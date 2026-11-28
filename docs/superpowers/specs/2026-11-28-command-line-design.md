@@ -137,3 +137,45 @@ The user pre-approved the design and asked to build straight away, so these are 
 4. **`BOOTPRI` leaves the Bootable flag alone.** If a partition isn't bootable, HDPart prints a note saying the priority won't matter until it is, and how to make it bootable (`SET <name> BOOTABLE=YES`).
 5. **Name clashes.** `NAME=` refuses a name another partition on the same disk has, and a name a different mounted device already has.
 6. **A field past the end of a short DosEnvec.** If a table's DosEnvec is too short to hold a field being set, the table size is raised to cover it. The fields in between get the values HDPart already reads for a missing field, so their meaning doesn't change.
+
+## Release 2 in detail (2026-11-28)
+
+The user asked for the second half straight after release 1, under the same pre-approval, so these are my calls.
+
+**Commands.**
+
+| Command | What it does |
+|---|---|
+| `INIT DRIVER/A/K UNIT/A/K/N` | A new, empty table from the disk's geometry. |
+| `ADD DRIVER/A/K UNIT/A/K/N [NAME] [SIZE] [FS] [BOOTABLE] [BOOTPRI] [MAXTRANSFER] [MASK] [BUFFERS] [BUFMEM]` | A new partition at the start of the largest free gap. `SIZE` is in MB; leave it out to fill the gap, as the window's New does. The name defaults to the lowest free `DH<n>`. |
+| `DELETE <part>` | Removes a partition. |
+| `RESIZE <part> SIZE=<MB> [START]` | Moves the end edge, or the start edge with `START`, as the Resize dialog does. |
+| `SPLIT DRIVER/A/K UNIT/A/K/N COUNT/A/N [FS]` | Splits the largest free gap into equal partitions, as the Split dialog does. A disk with no table starts from an empty one. |
+| `FILESYSTEM LIST\|ADD\|COPY\|REMOVE DRIVER/A/K UNIT/A/K/N [FILE] [DOSTYPE] [FROMDRIVER] [FROMUNIT]` | The Filesystems dialog. See below for the details. |
+| `FORMAT <part> [NAME=<volume>]` | Formats the partition into an empty volume, live, through `format_partition` as the window does. |
+| `LOADDRIVER FILE/A` | Loads a `.device` so `LIST` and the rest can reach it. |
+| `QUICKSETUP [WORK] [GAMES] [DEMOS]` | Quick setup without its window. See below for the details. |
+
+**`FILESYSTEM` details:**
+- `ADD` reads a handler file. The DosType is detected, or given with `DOSTYPE`. It replaces an embedded filesystem of the same DosType.
+- `COPY` takes one from another disk's table (`FROMDRIVER`, `FROMUNIT`, and `DOSTYPE` to pick one).
+- `REMOVE` is refused while a partition uses the filesystem.
+- Unlike the window's Save, an embedded filesystem no partition uses yet is kept, so `SET FS=` can use it next.
+
+**`QUICKSETUP` details:**
+- With no extras, only System is made.
+- It runs the wizard's own code: the same refusals, the same re-checks, the same steps.
+- A card whose old volumes were mounted gets the table with the marker, as in the wizard. Then the same command, after a restart, finishes the card.
+- A marked card is always finished as its marker says.
+
+**Rules for every command here:**
+- Writing needs `FORCE`. `TEST` shows the result and writes nothing (return code 5, meaning it would write).
+- The disk you booted from is refused, even with `FORCE`. Use the window, which warns and lets you override.
+- A mounted partition that would be removed, moved or resized is refused, even with `FORCE`. That includes every partition, for `INIT`.
+- `FORMAT` refuses the boot disk, as the window does. On a mounted partition it reformats the volume, as the window does after its confirmation, and needs `FORCE` like every write.
+- Every table write goes through one shared write-and-verify function (`src/ops.c`, moved from the window's Save path), which the window's Save and Quick setup also use.
+
+**Testing:** `make target-cli` gains three scenarios:
+- `layout` covers every command on a blank card, including formatting a fresh FFS and a fresh PFS3 partition. It also covers the refusals for mounted partitions.
+- `quick` runs `QUICKSETUP` on emulated IDE, and on KS 2.04 checks that an A500+ is refused.
+- `reboot` checks that layout commands on the disk you booted from are refused.

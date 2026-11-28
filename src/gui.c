@@ -27,6 +27,7 @@
 #include "driver.h"
 #include "rdb.h"
 #include "presets.h"
+#include "ops.h"
 #include "format.h"
 #include "safety.h"
 #include "fsload.h"
@@ -236,6 +237,17 @@ static int streq(const char *a, const char *b)
 
 /* Set the status-line text. The footer holds 33 characters. */
 #define STATUS_CHARS 33
+/* Quick setup run from the command line (gui_quick_cli): no windows; what a
+   requester or the checklist would show goes to the Shell instead. */
+static int g_headless;
+static void hl_out(const char *s)
+{
+    BPTR o = Output();
+    long n = 0;
+    while (s[n]) n++;
+    if (o && n) Write(o, (APTR)s, n);
+}
+
 static void gui_status(const char *s)
 {
     int p = 0;
@@ -533,6 +545,11 @@ static int gui_request(const char *title, const char *body, int twoButtons,
     int textW, dwW, dwH, dwL, dwT, btnY;
     int done = 0, result = 0;
     const char *p;
+
+    if (g_headless) {                       /* no window: say it, and take the safe answer */
+        hl_out(title); hl_out(": "); hl_out(body); hl_out("\n");
+        return 0;
+    }
 
     for (p = body; ; p++) {                 /* measure: lines + longest line */
         if (*p == '\n' || *p == 0) {
@@ -842,38 +859,6 @@ static int gui_stage_fs(void)
     return 1;
 }
 
-/* The table read back by qs_write_verified. Static: keep off the stack. */
-static RdbModel g_wv_chk;
-
-enum { WV_OK = 0, WV_NO_DEVICE, WV_NO_SPACE, WV_WRITE_FAILED, WV_MISMATCH };
-
-/* Write a table to one disk and read it back: the part of Save the Quick setup wizard shares.
-   Touches the model's setup_pending not at all: each caller decides that for itself. The read
-   table stays in g_wv_chk. `written`, if given, is called between the write and the read-back. */
-static int qs_write_verified(const char *driver, ULONG unit, RdbModel *m, void (*written)(void))
-{
-    DeviceHandle *h = dev_open(driver, unit);
-    int serr, rc = WV_WRITE_FAILED;
-
-    if (!h) return WV_NO_DEVICE;
-    serr = rdb_serialize(m, dev_block_io, h);
-    if (serr == RDB_OK) {
-        if (written) written();
-        rc = WV_MISMATCH;
-        /* read back and verify the partition count + first/last cylinders */
-        if (rdb_parse(&g_wv_chk, dev_block_io, h) == RDB_OK &&
-            g_wv_chk.num_parts == m->num_parts) {
-            int i; rc = WV_OK;
-            for (i = 0; i < g_wv_chk.num_parts; i++)
-                if (g_wv_chk.parts[i].low_cyl  != m->parts[i].low_cyl ||
-                    g_wv_chk.parts[i].high_cyl != m->parts[i].high_cyl) { rc = WV_MISMATCH; break; }
-        }
-        rdb_model_free(&g_wv_chk);
-    } else if (serr == RDB_ERR_NO_RDB_SPACE) rc = WV_NO_SPACE;
-    dev_close(h);
-    return rc;
-}
-
 static int gui_save(void)
 {
     int ok, wv, p = 0;
@@ -934,7 +919,7 @@ static int gui_save(void)
         return 0;
     }
 
-    wv = qs_write_verified(g_cur_driver, g_cur_unit, &g_model, 0);
+    wv = ops_write_verified(g_cur_driver, g_cur_unit, &g_model, 0);
     if (wv == WV_NO_DEVICE) { gui_msg("Save", "Could not open the device."); return 0; }
     ok = wv == WV_OK;
 
@@ -2773,6 +2758,7 @@ static void qs_working_draw(void)
 static void qs_working_show(void)
 {
     struct IntuiMessage *im;
+    if (!g_qs_wk) return;                   /* from the command line: no window */
     qs_working_draw();
     while ((im = GT_GetIMsg(g_qs_wk->UserPort)) != 0) {
         ULONG cl = im->Class;
@@ -2790,6 +2776,9 @@ static void qs_step(int i, const char *mark, const char *a, const char *b)
     s_cat(g_qs_steps[i], &p, a);
     if (b) s_cat(g_qs_steps[i], &p, b);
     g_qs_steps[i][p] = 0;
+    if (g_headless && (mark[0] == 'o' || mark[0] == '!')) {   /* a finished row, to the Shell */
+        hl_out("  "); hl_out(g_qs_steps[i]); hl_out("\n");
+    }
 }
 
 static void qs_table_written(void)
@@ -2819,7 +2808,7 @@ static int qs_tables_same(const RdbModel *c, const RdbModel *m)
 /* Does the read-back table say everything the wizard meant? */
 static int __attribute__((noinline)) qs_table_matches(const RdbModel *m)
 {
-    return qs_tables_same(&g_wv_chk, m);
+    return qs_tables_same(ops_readback(), m);
 }
 
 /* Is the marker on the card, and is the table everything the wizard would have written for
@@ -2944,7 +2933,7 @@ static int qs_table_steps(const DiscDisk *card, RdbModel *m)
 
     qs_step(0, "..", "Writing the partition table", 0);
     qs_working_show();
-    wv = qs_write_verified(card->driver, card->unit, m, qs_table_written);
+    wv = ops_write_verified(card->driver, card->unit, m, qs_table_written);
     if (wv == WV_NO_DEVICE || wv == WV_WRITE_FAILED || wv == WV_NO_SPACE) {
         g_qs_failed = 1;
         qs_step(0, "!!", "Writing the partition table", 0);
@@ -3031,7 +3020,7 @@ static int qs_run_steps(const DiscDisk *card, RdbModel *m, uint32_t mask)
 static int qs_clear_marker(const DiscDisk *card, RdbModel *m)
 {
     m->setup_pending = 0;
-    return qs_write_verified(card->driver, card->unit, m, 0) == WV_OK && qs_table_matches(m) &&
+    return ops_write_verified(card->driver, card->unit, m, 0) == WV_OK && qs_table_matches(m) &&
            qs_table_update(card) == 0;
 }
 
@@ -3109,6 +3098,12 @@ static int qs_working_begin(void)
     int dwL = 0, dwT = 0;
     int dwW = g_leftb + QS2_W + g_scr->WBorRight;
     int dwH = g_topb + 3 + g_qs_nsteps * QS_CF_ROW_H + 8 + 4 + QS_WK_BAR_H + 6 + g_scr->WBorBottom;
+    if (g_headless) {
+        g_qs_screen = 5;
+        g_qs_oldwin = me->pr_WindowPtr;
+        me->pr_WindowPtr = (APTR)-1;
+        return 1;
+    }
     dlg_center(dwW, dwH, &dwL, &dwT);
     g_qs_wk = dlg_open("Quick setup: working", dwL, dwT, dwW, dwH, 0, 0);
     if (!g_qs_wk) { gui_msg("Quick setup", kQsNoWindow); return 0; }
@@ -3121,6 +3116,10 @@ static int qs_working_begin(void)
 static void qs_working_end(int rc)
 {
     ((struct Process *)FindTask(0))->pr_WindowPtr = g_qs_oldwin;
+    if (g_headless) {
+        if (rc == QS_RUN_FAILED) { hl_out(g_qs_said); hl_out("\n"); }
+        return;
+    }
     qs_working_show();
     if (rc == QS_RUN_FAILED) gui_msg("Quick setup", g_qs_said);
     dlg_close(g_qs_wk, 0);
@@ -3565,6 +3564,66 @@ static void gui_quick_setup(void)
     }
     g_qs_refusal = 0;
     g_qs_screen = 0;
+}
+
+/* Quick setup from the command line (HDPart QUICKSETUP): the wizard's own checks and
+   steps, without its windows. A marked card is finished as its marker says. Returns a
+   DOS return code: 0 never (TEST and a run both write or would), 5 done or would be,
+   10 refused or stopped with nothing written, 20 something was written and failed. */
+int gui_quick_cli(uint32_t mask, int force, int test)
+{
+    static char num[12];
+    uint32_t marked = 0;
+    int r, i, resume, rc;
+
+    g_headless = 1;
+    r = qs_find_card(&g_qs_card);
+    if (r) {
+        qs_say(kQsRefusals[r], 0);
+        hl_out("Quick setup: "); hl_out(g_qs_said); hl_out("\n");
+        g_headless = 0;
+        return 10;
+    }
+    hl_out("Card       "); hl_out(g_qs_found); hl_out("\n");
+    hl_out("Size       "); hl_out(g_qs_size); hl_out("\n");
+    hl_out("Now holds  "); hl_out(g_qs_holds); hl_out("\n");
+    resume = qs_marker_on_card(&g_qs_card, &marked);
+    if (resume) mask = marked;
+    rdb_init_model(&g_qs_layout, g_qs_geo.cylinders, g_qs_geo.heads, g_qs_geo.sectors);
+    if (quick_layout(&g_qs_layout, mask) != RDB_OK) {
+        qs_say(kQsRefusals[QS_R_TOO_SMALL], 0);
+        hl_out("Quick setup: "); hl_out(g_qs_said); hl_out("\n");
+        g_headless = 0;
+        return 10;
+    }
+    hl_out(resume ? "Quick setup started on this card and waits to finish it:\n" : "It becomes:\n");
+    for (i = 0; i < g_qs_layout.num_parts; i++) {
+        int n = u2s(num, qs_part_mb(&g_qs_layout, &g_qs_layout.parts[i]));
+        num[n] = 0;
+        hl_out("  "); hl_out(g_qs_layout.parts[i].name); hl_out("  ");
+        hl_out(quick_volume_name(mask, i)); hl_out("  "); hl_out(num); hl_out(" MB\n");
+    }
+    if (test) { hl_out("TEST: nothing was written.\n"); g_headless = 0; return 5; }
+    if (!force) {
+        hl_out(resume ? "Add FORCE to format the card and finish it. Nothing was changed.\n"
+                      : "Everything on this card will be erased. Add FORCE to go ahead. Nothing was changed.\n");
+        g_headless = 0;
+        return 10;
+    }
+    g_qs_mask = mask;
+    r = resume ? qs_resume_run(&g_qs_card, &g_qs_layout, mask) : qs_run(&g_qs_card, &g_qs_layout, mask);
+    g_qs_screen = 0;
+    if (r == QS_RUN_DONE) { hl_out("The card is ready.\n"); rc = 5; }
+    else if (r == QS_RUN_MARKED) {
+        hl_out("The partition table is written. Old volumes of this card were in use, so\n"
+               "restart the Amiga from the HDPart floppy and run this command again to\n"
+               "format the card.\n");
+        rc = 5;
+    }
+    else if (r == QS_RUN_FAILED) rc = 20;
+    else { hl_out("Nothing was changed.\n"); rc = 10; }
+    g_headless = 0;
+    return rc;
 }
 
 /* A driver has been picked. The panel stays gone for this session. The gadget is freed at
