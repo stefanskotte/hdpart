@@ -586,6 +586,106 @@ static void write_partition_block(uint8_t *blk, const RdbModel *m,
     rdb_set_checksum(blk, PART_SUMMEDLONGS, PART_o_ChkSum);
 }
 
+/* The value rdb_parse reads for a DosEnvec field past the table's end. */
+static uint32_t env_missing(int idx)
+{
+    switch (idx) {
+        case DE_MaxTransfer: return RDB_ABSENT_MAXTRANSFER;
+        case DE_Mask:        return RDB_DEFAULT_MASK;
+        case DE_DosType:     return RDB_DOSTYPE_FFS_INTL;
+        default:             return 0u;
+    }
+}
+
+int rdb_patch_part_block(uint8_t *blk, const RdbPartPatch *pp, int *changed)
+{
+    uint8_t nb[RDB_BLOCK_BYTES];
+    uint32_t sl, ts;
+    int top = -1, k, n;
+    *changed = 0;
+    if (be_get32(blk + PART_o_ID) != ID_PART) return RDB_ERR_RANGE;
+    sl = be_get32(blk + PART_o_SummedLongs);
+    if (sl > RDB_BLOCK_BYTES / 4u) return RDB_ERR_RANGE;
+    memcpy(nb, blk, RDB_BLOCK_BYTES);
+    ts = env_get(nb, DE_TableSize);
+    if (ts < DE_HighCyl) return RDB_ERR_RANGE;      /* not a table we can trust */
+
+    if (pp->set & RDB_PP_NAME) {
+        for (n = 0; n < RDB_NAME_LEN && pp->name[n]; n++) ;
+        if (n == 0 || n >= RDB_NAME_LEN) return RDB_ERR_BAD_NAME;
+        nb[PART_o_DriveName] = (uint8_t)n;
+        for (k = 0; k < RDB_NAME_LEN - 1; k++)
+            nb[PART_o_DriveName + 1 + k] = (uint8_t)(k < n ? pp->name[k] : 0);
+    }
+    if (pp->set & RDB_PP_BUFFERS)     top = DE_NumBuffers;
+    if (pp->set & RDB_PP_BUFMEM)      top = DE_BufMemType;
+    if (pp->set & RDB_PP_MAXTRANSFER) top = DE_MaxTransfer;
+    if (pp->set & RDB_PP_MASK)        top = DE_Mask;
+    if (pp->set & RDB_PP_BOOTPRI)     top = DE_BootPri;
+    if (pp->set & RDB_PP_DOSTYPE)     top = DE_DosType;
+    if (top >= 0) {
+        /* the field must lie inside the checksummed longs */
+        if (sl * 4u < (uint32_t)(PART_o_Environment + (top + 1) * 4)) return RDB_ERR_RANGE;
+        if ((uint32_t)top > ts) {
+            for (k = (int)ts + 1; k <= top; k++) env_put(nb, k, env_missing(k));
+            env_put(nb, DE_TableSize, (uint32_t)top);
+        }
+    }
+    if (pp->set & RDB_PP_BOOTABLE) {
+        uint32_t f = be_get32(nb + PART_o_Flags) & ~RDB_PBFF_BOOTABLE;
+        be_put32(nb + PART_o_Flags, f | (pp->bootable ? RDB_PBFF_BOOTABLE : 0u));
+    }
+    if (pp->set & RDB_PP_BUFFERS)     env_put(nb, DE_NumBuffers,  pp->num_buffers);
+    if (pp->set & RDB_PP_BUFMEM)      env_put(nb, DE_BufMemType,  pp->bufmemtype);
+    if (pp->set & RDB_PP_MAXTRANSFER) env_put(nb, DE_MaxTransfer, pp->maxtransfer);
+    if (pp->set & RDB_PP_MASK)        env_put(nb, DE_Mask,        pp->mask);
+    if (pp->set & RDB_PP_BOOTPRI)     env_put(nb, DE_BootPri,     (uint32_t)pp->boot_pri);
+    if (pp->set & RDB_PP_DOSTYPE)     env_put(nb, DE_DosType,     pp->dos_type);
+    rdb_set_checksum(nb, sl, PART_o_ChkSum);
+
+    for (k = 0; k < RDB_BLOCK_BYTES; k++) if (nb[k] != blk[k]) { *changed = 1; break; }
+    memcpy(blk, nb, RDB_BLOCK_BYTES);
+    return RDB_OK;
+}
+
+static int find_rdsk_block(BlockIO io, void *ctx, uint8_t *blk);
+
+int rdb_patch_part(BlockIO io, void *ctx, int index, const RdbPartition *expect,
+                   const RdbPartPatch *pp, int write, int *changed)
+{
+    uint8_t blk[RDB_BLOCK_BYTES], chk[RDB_BLOCK_BYTES];
+    uint32_t ptr;
+    int i, r, n;
+    *changed = 0;
+    r = find_rdsk_block(io, ctx, blk);
+    if (r < 0) return RDB_ERR_IO;
+    if (r == 0) return RDB_ERR_NO_RDB;
+    if (index < 0) return RDB_ERR_RANGE;
+    ptr = be_get32(blk + RDB_o_PartitionList);
+    for (i = 0; ; i++) {
+        if (ptr == NULLPTR || ptr == 0 || i >= RDB_MAX_PARTS) return RDB_ERR_RANGE;
+        if (io(ctx, ptr, blk, 0)) return RDB_ERR_IO;
+        if (be_get32(blk + PART_o_ID) != ID_PART ||
+            !rdb_checksum_ok(blk, be_get32(blk + PART_o_SummedLongs))) return RDB_ERR_RANGE;
+        if (i == index) break;
+        ptr = be_get32(blk + PART_o_Next);
+    }
+    /* still the partition the caller read? */
+    n = blk[PART_o_DriveName];
+    if (n > RDB_NAME_LEN - 1) n = RDB_NAME_LEN - 1;
+    for (i = 0; i < n; i++) if ((char)blk[PART_o_DriveName + 1 + i] != expect->name[i]) return RDB_ERR_CHANGED;
+    if (expect->name[n] != 0) return RDB_ERR_CHANGED;
+    if (env_get(blk, DE_LowCyl) != expect->low_cyl || env_get(blk, DE_HighCyl) != expect->high_cyl)
+        return RDB_ERR_CHANGED;
+
+    r = rdb_patch_part_block(blk, pp, changed);
+    if (r != RDB_OK || !*changed || !write) return r;
+    if (io(ctx, ptr, blk, 1)) return RDB_ERR_IO;
+    if (io(ctx, ptr, chk, 0)) return RDB_ERR_IO;
+    for (i = 0; i < RDB_BLOCK_BYTES; i++) if (chk[i] != blk[i]) return RDB_ERR_VERIFY;
+    return RDB_OK;
+}
+
 static void write_fshd_block(uint8_t *blk, const RdbFileSys *fs,
                              uint32_t next_blk, uint32_t first_lseg)
 {

@@ -109,7 +109,9 @@ enum {
     RDB_ERR_IO       = -6,
     RDB_ERR_NO_RDB   = -7,
     RDB_ERR_RANGE    = -8,
-    RDB_ERR_NO_RDB_SPACE = -9
+    RDB_ERR_NO_RDB_SPACE = -9,
+    RDB_ERR_CHANGED  = -10,  /* the disk no longer holds what was read */
+    RDB_ERR_VERIFY   = -11   /* read back differs from what was written */
 };
 
 /* Find the largest unallocated cylinder range within [lo_cyl, hi_cyl].
@@ -217,6 +219,40 @@ int rdb_used_layout(BlockIO io, void *ctx, uint32_t *pct, RdbLayout *lay);
 uint16_t rdb_permille(uint32_t cyl, uint32_t cylinders);
 /* Where cylinder cyl sits in lo..hi, in 1/1000 (cyl is clamped to lo..hi+1). */
 uint16_t rdb_span_permille(uint32_t cyl, uint32_t lo, uint32_t hi);
+
+/* Change settings of one existing partition in place: only its PART block is
+   rewritten, and only the fields named in `set` change (plus the checksum), so
+   fields HDPart does not model survive. Used by the command line's SET/BOOTPRI. */
+#define RDB_PP_NAME        0x01u
+#define RDB_PP_BOOTABLE    0x02u
+#define RDB_PP_BOOTPRI     0x04u
+#define RDB_PP_DOSTYPE     0x08u
+#define RDB_PP_MAXTRANSFER 0x10u
+#define RDB_PP_MASK        0x20u
+#define RDB_PP_BUFFERS     0x40u
+#define RDB_PP_BUFMEM      0x80u
+typedef struct {
+    uint32_t set;                /* RDB_PP_* bits */
+    char     name[RDB_NAME_LEN];
+    uint8_t  bootable;
+    int32_t  boot_pri;
+    uint32_t dos_type, maxtransfer, mask, num_buffers, bufmemtype;
+} RdbPartPatch;
+/* Pure: apply pp to a PART block in memory. *changed is 1 if any byte would
+   differ. A DosEnvec too short for a field is extended, the fields in between
+   getting the defaults rdb_parse reads for a missing field. Returns RDB_OK, or
+   RDB_ERR_RANGE (not a PART block, table too short to extend, checksum area too
+   small) or RDB_ERR_BAD_NAME (empty or longer than 31). The block is changed
+   only when RDB_OK is returned; its checksum is set. */
+int rdb_patch_part_block(uint8_t *blk, const RdbPartPatch *pp, int *changed);
+/* Apply pp to partition `index` (chain order, as rdb_parse numbers them). The
+   block must still hold expect's name and cylinders, else RDB_ERR_CHANGED. With
+   write == 0 nothing is written (a dry run). After writing, reads the block back
+   and compares: RDB_ERR_VERIFY on a difference. Nothing is written when
+   *changed is 0. Returns RDB_OK, RDB_ERR_NO_RDB, RDB_ERR_IO, RDB_ERR_RANGE,
+   RDB_ERR_BAD_NAME, RDB_ERR_CHANGED or RDB_ERR_VERIFY. */
+int rdb_patch_part(BlockIO io, void *ctx, int index, const RdbPartition *expect,
+                   const RdbPartPatch *pp, int write, int *changed);
 
 /* rdb_Flags of the disk's RDSK block (all bits, as stored). Returns RDB_OK,
    RDB_ERR_NO_RDB or RDB_ERR_IO; *flags is 0 unless RDB_OK. */

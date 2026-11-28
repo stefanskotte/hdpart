@@ -772,6 +772,108 @@ static void test_rdsk_flags_kept(void)
     CHECK(rdb_disk_flags(ram_io, 0, &f) == RDB_ERR_NO_RDB && f == 0u);
 }
 
+/* In-place PART patch: only the named fields (and the checksum) change. */
+static void test_patch_part(void)
+{
+    RdbModel m, back;
+    RdbPartPatch pp;
+    uint8_t blk[RDB_BLOCK_BYTES], orig[RDB_BLOCK_BYTES];
+    uint32_t pb;
+    int changed = -1, i, diff;
+    memset(g_ram, 0, sizeof(g_ram));
+    rdb_init_model(&m, 996, 16, 63);
+    CHECK(rdb_add_partition(&m, "DH0", 100, RDB_DOSTYPE_FFS_INTL) == RDB_OK);
+    CHECK(rdb_add_partition(&m, "DH1", 100, RDB_DOSTYPE_FFS_INTL) == RDB_OK);
+    CHECK(rdb_serialize(&m, ram_io, 0) == RDB_OK);
+    /* a field another tool wrote that HDPart doesn't model: it must survive */
+    pb = be_get32(g_ram[0] + 28);                       /* first PART block */
+    pb = be_get32(g_ram[pb] + 16);                      /* second: DH1 */
+    be_put32(g_ram[pb] + 32, 0x12345678u);              /* pb_DevFlags */
+    be_put32(g_ram[pb] + 128 + 8 * 4, 5u);              /* de_Interleave */
+    rdb_set_checksum(g_ram[pb], be_get32(g_ram[pb] + 4), 8);
+    memcpy(orig, g_ram[pb], RDB_BLOCK_BYTES);
+
+    /* a dry run reports a change and writes nothing */
+    memset(&pp, 0, sizeof(pp));
+    pp.set = RDB_PP_BOOTPRI; pp.boot_pri = -3;
+    CHECK(rdb_patch_part(ram_io, 0, 1, &m.parts[1], &pp, 0, &changed) == RDB_OK);
+    CHECK(changed == 1);
+    CHECK(memcmp(g_ram[pb], orig, RDB_BLOCK_BYTES) == 0);
+
+    /* the write changes only de_BootPri and the checksum */
+    CHECK(rdb_patch_part(ram_io, 0, 1, &m.parts[1], &pp, 1, &changed) == RDB_OK);
+    CHECK(changed == 1);
+    CHECK(rdb_checksum_ok(g_ram[pb], be_get32(g_ram[pb] + 4)));
+    for (diff = 0, i = 0; i < RDB_BLOCK_BYTES; i++)
+        if (g_ram[pb][i] != orig[i] && !(i >= 8 && i < 12) && !(i >= 128 + 15 * 4 && i < 128 + 16 * 4)) diff++;
+    CHECK(diff == 0);
+    CHECK(rdb_parse(&back, ram_io, 0) == RDB_OK);
+    CHECK(back.parts[1].boot_pri == -3);
+    CHECK(back.parts[0].boot_pri == 0);
+    rdb_model_free(&back);
+
+    /* the same again: no change, nothing written */
+    memcpy(orig, g_ram[pb], RDB_BLOCK_BYTES);
+    CHECK(rdb_patch_part(ram_io, 0, 1, &m.parts[1], &pp, 1, &changed) == RDB_OK);
+    CHECK(changed == 0);
+    CHECK(memcmp(g_ram[pb], orig, RDB_BLOCK_BYTES) == 0);
+
+    /* every field at once, read back through rdb_parse */
+    memset(&pp, 0, sizeof(pp));
+    pp.set = RDB_PP_NAME | RDB_PP_BOOTABLE | RDB_PP_DOSTYPE | RDB_PP_MAXTRANSFER |
+             RDB_PP_MASK | RDB_PP_BUFFERS | RDB_PP_BUFMEM;
+    strcpy(pp.name, "Work");
+    pp.bootable = 1; pp.dos_type = 0x50465303u; pp.maxtransfer = 0x00FFFFFFu;
+    pp.mask = 0xFFFFFFFCu; pp.num_buffers = 77; pp.bufmemtype = 3;
+    CHECK(rdb_patch_part(ram_io, 0, 1, &m.parts[1], &pp, 1, &changed) == RDB_OK);
+    CHECK(changed == 1);
+    CHECK(rdb_parse(&back, ram_io, 0) == RDB_OK);
+    CHECK(strcmp(back.parts[1].name, "Work") == 0);
+    CHECK(back.parts[1].bootable == 1 && back.parts[1].dos_type == 0x50465303u);
+    CHECK(back.parts[1].maxtransfer == 0x00FFFFFFu && back.parts[1].mask == 0xFFFFFFFCu);
+    CHECK(back.parts[1].num_buffers == 77 && back.parts[1].bufmemtype == 3);
+    CHECK(back.parts[1].boot_pri == -3);
+    CHECK(be_get32(g_ram[pb] + 32) == 0x12345678u);     /* still there */
+    CHECK(be_get32(g_ram[pb] + 128 + 8 * 4) == 5u);
+    rdb_model_free(&back);
+
+    /* the expected partition must still be there */
+    CHECK(rdb_patch_part(ram_io, 0, 1, &m.parts[1], &pp, 1, &changed) == RDB_ERR_CHANGED);
+    CHECK(rdb_patch_part(ram_io, 0, 5, &m.parts[1], &pp, 1, &changed) == RDB_ERR_RANGE);
+
+    /* names: empty and too long are refused, the block unchanged */
+    memcpy(blk, g_ram[pb], RDB_BLOCK_BYTES);
+    memset(&pp, 0, sizeof(pp)); pp.set = RDB_PP_NAME;
+    CHECK(rdb_patch_part_block(blk, &pp, &changed) == RDB_ERR_BAD_NAME);
+    for (i = 0; i < RDB_NAME_LEN - 1; i++) pp.name[i] = 'X';
+    pp.name[RDB_NAME_LEN - 1] = 0;
+    CHECK(rdb_patch_part_block(blk, &pp, &changed) == RDB_OK);   /* 31 fits */
+    CHECK(blk[36] == 31);
+
+    /* a short DosEnvec (table size 11: up to de_NumBuffers) grows to hold BootPri;
+       the fields in between get the defaults rdb_parse reads for a missing field */
+    memcpy(blk, g_ram[pb], RDB_BLOCK_BYTES);
+    be_put32(blk + 128, 11);
+    for (i = 12; i <= 16; i++) be_put32(blk + 128 + i * 4, 0xDEADBEEFu);
+    rdb_set_checksum(blk, be_get32(blk + 4), 8);
+    memset(&pp, 0, sizeof(pp)); pp.set = RDB_PP_BOOTPRI; pp.boot_pri = 2;
+    CHECK(rdb_patch_part_block(blk, &pp, &changed) == RDB_OK && changed == 1);
+    CHECK(be_get32(blk + 128) == 15);
+    CHECK(be_get32(blk + 128 + 12 * 4) == 0);                    /* BufMemType */
+    CHECK(be_get32(blk + 128 + 13 * 4) == RDB_ABSENT_MAXTRANSFER);
+    CHECK(be_get32(blk + 128 + 14 * 4) == RDB_DEFAULT_MASK);
+    CHECK(be_get32(blk + 128 + 15 * 4) == 2u);
+    CHECK(be_get32(blk + 128 + 16 * 4) == 0xDEADBEEFu);          /* past the table: untouched */
+    CHECK(rdb_checksum_ok(blk, be_get32(blk + 4)));
+    /* below de_HighCyl the table can't be trusted: refused */
+    be_put32(blk + 128, 9);
+    rdb_set_checksum(blk, be_get32(blk + 4), 8);
+    memcpy(orig, blk, RDB_BLOCK_BYTES);
+    CHECK(rdb_patch_part_block(blk, &pp, &changed) == RDB_ERR_RANGE);
+    CHECK(memcmp(blk, orig, RDB_BLOCK_BYTES) == 0);
+    rdb_model_free(&m);
+}
+
 int main(int argc, char **argv)
 {
     if (argc >= 2 && strcmp(argv[1], "--emit") == 0) {
@@ -853,6 +955,7 @@ int main(int argc, char **argv)
     test_rdsk_flags_kept();
     test_geometry_agrees();
     test_cap_cylinders();
+    test_patch_part();
     if (g_fail) { printf("%d CHECK(s) FAILED\n", g_fail); return 1; }
     printf("ALL TESTS PASSED\n");
     return 0;
