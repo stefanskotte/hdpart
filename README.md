@@ -29,6 +29,9 @@ single window, runs on a real Workbench or boots standalone from its own floppy.
 - File pickers use `asl.library` when it's there, which the boot floppy doesn't
   include, and a typed path otherwise. *Load asl.library...* can bring one in from
   another disk.
+- **Command line** for scripts: list disks and partitions, show one, change a
+  partition's settings, and set boot priorities from the startup-sequence. See
+  [below](#command-line).
 - Freestanding 68000 build — runs on a stock A500+/A600/A1200/A4000.
 
 ![HDPart partitioning a disk](docs/screenshot.png)
@@ -63,6 +66,59 @@ so and changes nothing.
 **How far it has been tested:** in an emulator only. It has not yet been run on
 real hardware, or with a real Workbench install. Keep a copy of anything you
 care about on the card.
+
+## Command line
+
+With no arguments HDPart opens its window. From the Shell or a script:
+
+```
+HDPart LIST [DRIVER=<device>] [UNIT=<n>]
+HDPart SHOW <partition>
+HDPart SET <partition> [NAME=] [FS=] [BOOTABLE=YES|NO] [BOOTPRI=] [MAXTRANSFER=]
+           [MASK=] [BUFFERS=] [BUFMEM=] [FORCE] [TEST] [QUIET] [REBOOT]
+HDPart BOOTPRI <partition>=<pri> ... [TEST] [QUIET] [REBOOT]
+```
+
+Add `?` after a command for its template.
+
+- **A partition** is named as you know it, `DH0` or `DH0:`. HDPart first looks for a
+  mounted device of that name and finds its partition by cylinders, so it works even
+  if AmigaDOS renamed the device. Otherwise it looks through every disk's partition
+  table. If two disks have a partition of that name, add `DRIVER=` and `UNIT=`.
+- **Values** are the ones the Edit dialog offers. `FS=` takes `FFS`, `OFS`,
+  `FFS-INTL`, `FFS-DC`, `DOS3`, `PFS3` or a number like `0x444F5303`. `MAXTRANSFER=`,
+  `MASK=`, `BUFFERS=` and `BUFMEM=` take a number or the dialog's preset names
+  (`IDE-SAFE`, `ZORRO-II-DMA`, `MORE-CACHE`, `CHIP`...).
+- **Only what you change is written.** HDPart rewrites just that partition's block
+  in the partition table, then reads it back. If everything is already set, nothing is
+  written. These changes don't move partitions or touch their data, so they work on
+  the disk you booted from. They take effect after a reboot.
+- **Refused without `FORCE`:** a filesystem with no handler on that disk, and changing
+  the filesystem of a mounted partition.
+- `TEST` says what would change and writes nothing. `QUIET` prints only errors.
+  `REBOOT` reboots after 5 seconds, and only when something was written.
+
+Return codes:
+
+| Code | Meaning |
+|---|---|
+| 0 | Nothing needed changing (or a command that only reads) |
+| 5 (WARN) | Written. With `TEST`: would be written |
+| 10 (ERROR) | Refused: bad arguments, partition not found or ambiguous. Nothing written |
+| 20 (FAIL) | A write or read-back failed |
+
+Several OS installs on one disk, booting the one that matches the Kickstart:
+
+```
+C:Version >NIL: exec.library 47
+IF WARN
+   HDPart BOOTPRI DH0=2 DH1=0 QUIET REBOOT
+ENDIF
+```
+
+On the next boot the priorities are already set, so nothing is written and it
+doesn't reboot again. Init, partitioning, Format and Quick setup from the command line
+come in a later release.
 
 ## Credits & attribution
 
@@ -111,6 +167,7 @@ On-target suite, which drives the real GUI in WinUAE on Kickstart 2.04, 3.1 and
 ```sh
 make target-test    # the normal UI, on those three Kickstarts
 make target-quick   # Quick setup, on emulated IDE, for every machine whose ROM you set
+make target-cli     # the command line, on those three Kickstarts
 ```
 
 ## License

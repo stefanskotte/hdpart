@@ -61,6 +61,25 @@ pickers use the typed path) and Load asl.library, loading a working `.device`, B
 and Boot Pri, Resize with Move Start, booting from a formatted partition, and real
 hardware. `quick.mjs` below reads and writes files on formatted volumes on emulated IDE.
 
+## The command line: `cli.mjs`
+
+```sh
+make target-cli              # KS 2.04, 3.1 and 3.2
+make target-cli KS=ks31      # one
+```
+
+No clicking: each scenario boots, runs HDPart from a startup-sequence that writes its
+output and return codes to a host directory (`LOG:`), and is checked from the host,
+including a byte-by-byte diff of the hardfile, so a write outside the intended PART
+block fields fails.
+
+| Scenario | What it does |
+|---|---|
+| `commands` | Boots from a directory with a card whose table rdbtool made. `LIST`, `SHOW`, `SET` (twice, the second finding nothing to change), every refusal, `BOOTPRI`, `TEST` and `QUIET`, with their return codes |
+| `reboot` | Boots from the card's DH0, whose startup-sequence runs `BOOTPRI DH0=2 DH1=0 REBOOT` on the disk it booted from. It must reboot exactly once, then find nothing to change |
+
+Logs go to `out/target-cli/<ks>/<scenario>/log/`.
+
 ## Emulated IDE: `quick.mjs`
 
 The suite above uses `uaehf.device`. Quick setup targets the internal IDE port, so `quick.mjs`
