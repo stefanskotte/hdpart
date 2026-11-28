@@ -201,6 +201,10 @@ endif
 target-quick: $(OUT).exe $(VOLCHECK)
 	@node tests/target/quick.mjs $(QUICK)
 
+# `make target-cli`     the command line (LIST, SHOW, SET, BOOTPRI) in WinUAE; KS picks Kickstarts.
+target-cli: $(OUT).exe
+	@node tests/target/cli.mjs $(KS)
+
 clean:
 	$(info Cleaning...)
 ifdef WINDOWS

@@ -31,7 +31,7 @@ export function readRdb(file) {
     const p = block(d, n, 'PART');
     out.parts.push({ name: p.toString('latin1', 37, 37 + p[36]), flags: p.readUInt32BE(20), low: p.readUInt32BE(128 + 36), high: p.readUInt32BE(128 + 40),
       dosType: p.readUInt32BE(128 + 64), numBuffers: p.readUInt32BE(128 + 44), bufMemType: p.readUInt32BE(128 + 48),
-      maxTransfer: p.readUInt32BE(128 + 52), mask: p.readUInt32BE(128 + 56) });
+      maxTransfer: p.readUInt32BE(128 + 52), mask: p.readUInt32BE(128 + 56), bootPri: p.readInt32BE(128 + 60), block: n });
     n = p.readUInt32BE(16);
   }
   for (let n = r.readUInt32BE(32); n !== NIL;) {
