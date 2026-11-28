@@ -18,3 +18,5 @@ cc -std=c99 -Wall -Wextra -g -o /tmp/hdpart_fsres tests/test_fsres.c src/fsres.c
 /tmp/hdpart_fsres
 cc -std=c99 -Wall -Wextra -g -o /tmp/hdpart_quick tests/test_quick.c src/quick.c src/rdb.c
 /tmp/hdpart_quick
+cc -std=c99 -Wall -Wextra -g -o /tmp/hdpart_presets tests/test_presets.c src/presets.c
+/tmp/hdpart_presets

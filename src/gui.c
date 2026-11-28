@@ -26,6 +26,7 @@
 #include "device.h"
 #include "driver.h"
 #include "rdb.h"
+#include "presets.h"
 #include "format.h"
 #include "safety.h"
 #include "fsload.h"
@@ -193,40 +194,6 @@ static void fs_pool_remove(int idx)
 
 /* -------------------------------------------------------------------------- */
 
-/* Render a DosType to a short label: "DOS\3" / "PFS\3" / "SFS\0" when bytes 0-2
-   are printable, else "0x........". out needs >= 12 bytes. */
-static void dostype_label(char *out, uint32_t t)
-{
-    static const char hx[] = "0123456789ABCDEF";
-    unsigned char b0 = (unsigned char)(t >> 24), b1 = (unsigned char)(t >> 16),
-                  b2 = (unsigned char)(t >> 8),  b3 = (unsigned char)t;
-    int p = 0;
-    if (b0 >= 0x20 && b0 < 0x7F && b1 >= 0x20 && b1 < 0x7F && b2 >= 0x20 && b2 < 0x7F) {
-        out[p++] = (char)b0; out[p++] = (char)b1; out[p++] = (char)b2; out[p++] = '\\';
-        if (b3 < 10) out[p++] = (char)('0' + b3);
-        else { out[p++] = hx[(b3 >> 4) & 0xF]; out[p++] = hx[b3 & 0xF]; }
-    } else {
-        int i; out[p++] = '0'; out[p++] = 'x';
-        for (i = 0; i < 8; i++) out[p++] = hx[(t >> ((7 - i) * 4)) & 0xF];
-    }
-    out[p] = 0;
-}
-
-/* Friendly filesystem label for the list's Type column: "FFS"/"OFS" plus " Intl"
-   and " DC" for a ROM DOS type, else the raw DosType. out needs >= 16 bytes. */
-static void fstype_label(char *out, uint32_t t)
-{
-    if ((t & 0xFFFFFF00u) == 0x444F5300u && (t & 0xFFu) <= 7) {
-        int p = 0;
-        s_cat(out, &p, (t & 1u) ? "FFS" : "OFS");
-        if (t & 2u) s_cat(out, &p, " Intl");
-        if (t & 4u) s_cat(out, &p, " DC");
-        out[p] = 0;
-    } else {
-        dostype_label(out, t);
-    }
-}
-
 /* Forward decls. */
 static void gui_about(void);
 static void gui_load_driver(void);
@@ -333,7 +300,7 @@ static void gui_refresh_parts(void)
             int p = 0, k;
             for (k = 0; pt->name[k] && k < 11; k++) row[p++] = pt->name[k];
             s_pad(row, &p, 12);
-            { char tb[16]; fstype_label(tb, pt->dos_type); s_cat(row, &p, tb); }
+            { char tb[16]; presets_fs_label(tb, pt->dos_type); s_cat(row, &p, tb); }
             s_pad(row, &p, 24);
             p += u2s(row + p, pt->low_cyl);            s_pad(row, &p, 32);
             p += u2s(row + p, pt->high_cyl);           s_pad(row, &p, 40);
@@ -1054,50 +1021,9 @@ static int parse_hex32(const char *s, uint32_t *out)
     return 1;
 }
 
-/* Edit partition `index` of g_model via a modal dialog. Returns 1 if applied. */
-/* Presets for the advanced settings. The cycle shows the short NAME; the adjacent
-   field always holds the effective value (filled + disabled for a preset, editable
-   for Custom). Values and wording come from disassembling the Kickstart ROMs, PFS3
-   and SFS: docs/reference/rom-findings-maxtransfer-mask-buffers.md. */
-static const char *const kMaxTLabels[] = { "IDE safe", "SCSI", "No limit", "Custom", 0 };
-static const uint32_t    kMaxTValues[] = { 0x0001FE00u, 0x00FFFFFFu, 0x7FFFFFFFu };
-static const char *const kMaxTHelp[]   = {
-    "Safe on every disk",
-    "SCSI controllers",
-    "3.1.4+ IDE, or drivers that split",
-    "Too high can silently corrupt data"
-};
-#define N_MAXT 3
-
-static const char *const kMaskLabels[] = { "Default", "Zorro II DMA", "No mask", "Long-aligned", "Custom", 0 };
-static const uint32_t    kMaskValues[] = { 0x7FFFFFFEu, 0x00FFFFFEu, 0xFFFFFFFFu, 0xFFFFFFFCu };
-static const char *const kMaskHelp[]   = {
-    "IDE, A3000 and 32-bit DMA",
-    "24-bit DMA: see Buffer memory too",
-    "IDE and A3000 only",
-    "Only if your controller asks for it",
-    "Advanced - enter a hex value"
-};
-#define N_MASK 4
-
-static const char *const kBufLabels[] = { "Default", "Low memory", "More cache", "Custom", 0 };
-static const uint32_t    kBufValues[] = { 30u, 10u, 100u };
-static const char *const kBufHelp[]   = {
-    "FFS ~17 KB; PFS3 uses 150, ~155 KB",
-    "FFS ~6 KB; PFS3 ~11 KB; SFS uses 32",
-    "FFS ~56 KB, PFS3 ~106, SFS ~54",
-    "Type a number, 1 or more"
-};
-#define N_BUF 3
-
-static const char *const kMemLabels[] = { "Any", "Chip", "Custom", 0 };
-static const uint32_t    kMemValues[] = { 0u, 3u };
-static const char *const kMemHelp[]   = {
-    "IDE and 32-bit DMA",
-    "Zorro II DMA with RAM above 16 MB",
-    "Advanced - enter a hex value"
-};
-#define N_MEM 2
+/* Presets for the advanced settings (tables in presets.c, shared with the command
+   line). The cycle shows the short NAME; the adjacent field always holds the
+   effective value (filled + disabled for a preset, editable for Custom). */
 
 /* The long explanations behind the "?" buttons. */
 static const char kMaxTInfo[] =
@@ -1261,7 +1187,7 @@ static int gui_edit_dialog(int index)
       /* Pool entries from g_fs_pool (PFS3, SFS, etc.) — label shows DosType (#3 fix). */
       fsPoolBase = n;
       for (kk = 0; kk < g_fs_npool && n < (int)(sizeof fsLabels / sizeof fsLabels[0]) - 2; kk++) {
-          dostype_label(fsPoolLbl[kk], g_fs_pool[kk].dos_type);
+          presets_dostype_label(fsPoolLbl[kk], g_fs_pool[kk].dos_type);
           fsLabels[n] = fsPoolLbl[kk];
           fsPoolIdx[n] = kk;
           n++;
@@ -1272,7 +1198,7 @@ static int gui_edit_dialog(int index)
           for (kn = fsPoolBase; kn < n; kn++) {
               if (g_fs_pool[fsPoolIdx[kn]].dos_type == pt->dos_type) { inPool = 1; break; }
           }
-          if (!inPool) { dostype_label(fsKeep, pt->dos_type); fsKeepIdx = n; fsLabels[n++] = fsKeep; }
+          if (!inPool) { presets_dostype_label(fsKeep, pt->dos_type); fsKeepIdx = n; fsLabels[n++] = fsKeep; }
           else fsKeepIdx = -1;
       } else { fsKeepIdx = -1; }
       fsLabels[n] = 0; }
@@ -4185,7 +4111,7 @@ static void fs_build_row(char *row, int idx, int sel)
     RdbFileSys *fs = &g_fs_pool[idx];
     int p = 0;
     char dtbuf[12];
-    dostype_label(dtbuf, fs->dos_type);
+    presets_dostype_label(dtbuf, fs->dos_type);
     row[p++] = (idx == sel) ? '>' : ' ';
     row[p++] = ' ';
     s_cat(row, &p, dtbuf); s_pad(row, &p, 13);
@@ -4973,7 +4899,7 @@ static void gui_draw_details(void)
         gui_text(x + 3, y + 4, pt->name, g_pen_text);
         gui_box(x + 2, y + 14, w - 4, 1, g_pen_text);
 
-        p = 0; { char tb[16]; fstype_label(tb, pt->dos_type); s_cat(buf, &p, tb); }
+        p = 0; { char tb[16]; presets_fs_label(tb, pt->dos_type); s_cat(buf, &p, tb); }
         for (i = 0; i < g_fs_npool; i++)
             if (g_fs_pool[i].dos_type == pt->dos_type) {
                 s_cat(buf, &p, " ");
