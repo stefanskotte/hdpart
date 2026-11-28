@@ -179,6 +179,21 @@ adf: $(OUT).exe tools/HDPart.info tools/Disk.info tools/system-configuration
 	    echo "Built -> $(ADF)  (no asl.library; typed-path fallback + Load asl.library...)" ; \
 	fi
 
+# `make lha`            out/HDPart-<ver>.lha: the program, its icon and the docs in a
+#                       HDPart drawer, for Hangar and Aminet. Needs LHa for UNIX
+#                       (brew install lha; apt install jlha-utils).
+LHA = out/HDPart-$(ADFVER).lha
+lha: $(OUT).exe tools/HDPart.info
+	@command -v lha >/dev/null 2>&1 || { echo "ERROR: lha not found - install LHa for UNIX (brew install lha / apt install jlha-utils)"; exit 1; }
+	@rm -rf out/lha $(LHA) && mkdir -p out/lha/HDPart
+	@cp $(OUT).exe out/lha/HDPart/HDPart
+	@cp tools/HDPart.info out/lha/HDPart/HDPart.info
+	@cp README.md out/lha/HDPart/ReadMe.md
+	@cp LICENSE out/lha/HDPart/LICENSE
+	@cd out/lha && lha aq ../HDPart-$(ADFVER).lha HDPart
+	@rm -rf out/lha
+	$(info Built $(LHA))
+
 # `make target-test`    run the full on-target suite in WinUAE on KS 2.04, 3.1 and 3.2.
 #                       Needs WinUAE, mcp-winuae-emu and ROMs: see tests/target/README.md.
 target-test: $(OUT).exe

@@ -60,14 +60,17 @@ jobs:
         with:
           python-version: '3.x'
 
-      - name: Install amitools (xdftool)
-        run: pip install amitools
+      - name: Install amitools (xdftool) and LHa
+        run: |
+          pip install amitools
+          sudo apt-get update -qq && sudo apt-get install -y -qq jlha-utils
 
       - name: Verify tooling
         run: |
           m68k-amiga-elf-gcc --version | head -1
           command -v elf2hunk
           command -v xdftool
+          command -v lha
 
       - name: Engine host tests
         run: ./tests/run-host-tests.sh
@@ -78,11 +81,14 @@ jobs:
       - name: Build ADF
         run: make adf ADFVER="${{ steps.ver.outputs.version }}"
 
+      - name: Build LHA (for Hangar and Aminet)
+        run: make lha ADFVER="${{ steps.ver.outputs.version }}"
+
       - name: Collect versioned artifacts
         run: |
           VERSION="${{ steps.ver.outputs.version }}"
           cp out/HDPart.exe "out/HDPart-$VERSION.exe"
-          ls -la "out/HDPart-$VERSION.adf" "out/HDPart-$VERSION.exe"
+          ls -la "out/HDPart-$VERSION.adf" "out/HDPart-$VERSION.exe" "out/HDPart-$VERSION.lha"
 
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
@@ -92,3 +98,4 @@ jobs:
           files: |
             out/HDPart-${{ steps.ver.outputs.version }}.adf
             out/HDPart-${{ steps.ver.outputs.version }}.exe
+            out/HDPart-${{ steps.ver.outputs.version }}.lha
