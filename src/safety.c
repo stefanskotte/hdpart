@@ -239,6 +239,13 @@ static int live_parts(void)
     return n;
 }
 
+int safety_live_list(const MountedPart **out)
+{
+    int n = live_parts();
+    *out = g_live_parts;
+    return n;
+}
+
 int safety_partition_mounted(const char *driver, uint32_t unit,
                              uint32_t low_cyl, uint32_t high_cyl, char out_name[8])
 {
