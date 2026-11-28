@@ -148,8 +148,8 @@ install-fsuae:
 #                       existing Workbench and double-click HDPart; it is also
 #                       bootable (auto-runs HDPart on the Workbench screen). Needs
 #                       amitools' xdftool (pip3 install amitools).
-# ADFVER: keep in sync with the window title in src/gui.c ("HDPart 0.14").
-ADFVER = 0.14
+# ADFVER: keep in sync with the window title in src/gui.c ("HDPart 0.15").
+ADFVER = 0.15
 ADF    = out/HDPart-$(ADFVER).adf
 
 adf: $(OUT).exe tools/HDPart.info tools/Disk.info tools/system-configuration
