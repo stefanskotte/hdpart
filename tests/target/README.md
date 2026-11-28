@@ -76,7 +76,11 @@ block fields fails.
 | Scenario | What it does |
 |---|---|
 | `commands` | Boots from a directory with a card whose table rdbtool made. `LIST`, `SHOW`, `SET` (twice, the second finding nothing to change), every refusal, `BOOTPRI`, `TEST` and `QUIET`, with their return codes |
-| `reboot` | Boots from the card's DH0, whose startup-sequence runs `BOOTPRI DH0=2 DH1=0 REBOOT` on the disk it booted from. It must reboot exactly once, then find nothing to change |
+| `reboot` | Boots from the card's DH0, whose startup-sequence runs `BOOTPRI DH0=2 DH1=0 REBOOT` on the disk it booted from. It must reboot exactly once, then find nothing to change. `DELETE` on that disk is refused on both boots |
+| `layout` | A blank card: `INIT`, `SPLIT`, `DELETE`, `RESIZE`, `ADD`, `FILESYSTEM ADD`/`LIST`/`REMOVE`, `SET FS=PFS3`, `FORMAT` (fresh FFS and fresh PFS3, then a file written to the new volume), and the refusals once partitions are mounted. The table, the embedded handler (byte-exact) and the volume labels are checked on the host. Its FFS volume is called Sys, which once fooled the boot-disk check |
+| `quick` | `QUICKSETUP` on a 256 MB card on emulated IDE: `TEST`, without `FORCE`, and a real run, then the three volumes are checked. On KS 2.04 (an A500+, no IDE port) it must refuse and leave the card untouched |
+
+`CLI_ONLY=layout,quick` runs only some scenarios.
 
 Logs go to `out/target-cli/<ks>/<scenario>/log/`.
 

@@ -69,7 +69,8 @@ care about on the card.
 
 ## Command line
 
-With no arguments HDPart opens its window. From the Shell or a script:
+With no arguments HDPart opens its window. From the Shell or a script, everything the
+window does is a command. Add `?` after one for its template.
 
 ```
 HDPart LIST [DRIVER=<device>] [UNIT=<n>]
@@ -77,26 +78,55 @@ HDPart SHOW <partition>
 HDPart SET <partition> [NAME=] [FS=] [BOOTABLE=YES|NO] [BOOTPRI=] [MAXTRANSFER=]
            [MASK=] [BUFFERS=] [BUFMEM=] [FORCE] [TEST] [QUIET] [REBOOT]
 HDPart BOOTPRI <partition>=<pri> ... [TEST] [QUIET] [REBOOT]
-```
 
-Add `?` after a command for its template.
+HDPart INIT DRIVER=<device> UNIT=<n>
+HDPart ADD DRIVER=<device> UNIT=<n> [NAME=] [SIZE=<MB>] [FS=] [the settings SET takes]
+HDPart DELETE <partition>
+HDPart RESIZE <partition> SIZE=<MB> [START]
+HDPart SPLIT DRIVER=<device> UNIT=<n> COUNT=<n> [FS=]
+HDPart FORMAT <partition> [NAME=<volume>]
+HDPart FILESYSTEM LIST|ADD|COPY|REMOVE DRIVER=<device> UNIT=<n> [FILE=] [DOSTYPE=]
+                  [FROMDRIVER=] [FROMUNIT=]
+HDPart LOADDRIVER <file>
+HDPart QUICKSETUP [WORK] [GAMES] [DEMOS]
+```
 
 - **A partition** is named as you know it, `DH0` or `DH0:`. HDPart first looks for a
   mounted device of that name and finds its partition by cylinders, so it works even
   if AmigaDOS renamed the device. Otherwise it looks through every disk's partition
   table. If two disks have a partition of that name, add `DRIVER=` and `UNIT=`.
-- **Values** are the ones the Edit dialog offers. `FS=` takes `FFS`, `OFS`,
-  `FFS-INTL`, `FFS-DC`, `DOS3`, `PFS3` or a number like `0x444F5303`. `MAXTRANSFER=`,
-  `MASK=`, `BUFFERS=` and `BUFMEM=` take a number or the dialog's preset names
-  (`IDE-SAFE`, `ZORRO-II-DMA`, `MORE-CACHE`, `CHIP`...).
-- **Only what you change is written.** HDPart rewrites just that partition's block
-  in the partition table, then reads it back. If everything is already set, nothing is
-  written. These changes don't move partitions or touch their data, so they work on
-  the disk you booted from. They take effect after a reboot.
-- **Refused without `FORCE`:** a filesystem with no handler on that disk, and changing
-  the filesystem of a mounted partition.
-- `TEST` says what would change and writes nothing. `QUIET` prints only errors.
-  `REBOOT` reboots after 5 seconds, and only when something was written.
+- **Values** are the ones the window offers. `FS=` takes `FFS`, `OFS`, `FFS-INTL`,
+  `FFS-DC`, `DOS3`, `PFS3` or a number like `0x444F5303`. `MAXTRANSFER=`, `MASK=`,
+  `BUFFERS=` and `BUFMEM=` take a number or the Edit dialog's preset names
+  (`IDE-SAFE`, `ZORRO-II-DMA`, `MORE-CACHE`, `CHIP`...). `SIZE=` is in MB.
+- **`SET` and `BOOTPRI` only write what you change.** HDPart rewrites just that
+  partition's block in the table and reads it back. If everything is already set,
+  nothing is written. These don't move partitions or touch their data, so they work
+  on the disk you booted from, and take effect after a reboot. Refused without
+  `FORCE`: a filesystem with no handler on that disk, and changing the filesystem of a
+  mounted partition.
+- **Everything else writes only with `FORCE`.** `TEST` shows the result instead.
+  - `INIT`, `ADD`, `DELETE`, `RESIZE`, `SPLIT` and `FILESYSTEM` rewrite the whole
+    table and read it back, as the window's Save does.
+  - `ADD` and `SPLIT` use the largest free space, as New and Split do. `ADD` without
+    `SIZE` fills it.
+  - `RESIZE` moves the end, or the start with `START`. The partition's data is lost.
+  - On a disk with no table, `ADD` and `SPLIT` start from an empty one.
+- **Always refused, even with `FORCE`:** changing the layout of the disk you booted
+  from, or formatting it, and removing, moving or resizing a mounted partition. The
+  window can do some of these, with a warning.
+- `FORMAT` formats one partition into an empty volume, live. A mounted one is
+  reformatted. A fresh partition is mounted under its name.
+- `FILESYSTEM ADD` embeds a handler from a file, `COPY` from another disk's table, and
+  `REMOVE` takes one out unless a partition uses it.
+- `LOADDRIVER` loads a `.device`, so the other commands can reach its disks.
+- `QUICKSETUP` is Quick setup without its window, with the same checks: an A600,
+  A1200 or A4000 with one card on the internal IDE port. It makes System plus what
+  you name, and formats them. If the card's old volumes were in use, it writes the
+  table, and the same command after a restart finishes the card.
+- `TEST` says what would happen and writes nothing. `QUIET` (on `SET` and `BOOTPRI`)
+  prints only errors. `REBOOT` reboots after 5 seconds, and only when something was
+  written.
 
 Return codes:
 
@@ -104,7 +134,7 @@ Return codes:
 |---|---|
 | 0 | Nothing needed changing (or a command that only reads) |
 | 5 (WARN) | Written. With `TEST`: would be written |
-| 10 (ERROR) | Refused: bad arguments, partition not found or ambiguous. Nothing written |
+| 10 (ERROR) | Refused: bad arguments, partition not found or ambiguous, `FORCE` missing. Nothing written |
 | 20 (FAIL) | A write or read-back failed |
 
 Several OS installs on one disk, booting the one that matches the Kickstart:
@@ -117,8 +147,15 @@ ENDIF
 ```
 
 On the next boot the priorities are already set, so nothing is written and it
-doesn't reboot again. Init, partitioning, Format and Quick setup from the command line
-come in a later release.
+doesn't reboot again.
+
+A new card on a second controller, in one go:
+
+```
+HDPart SPLIT DRIVER=scsi.device UNIT=1 COUNT=2 FORCE
+HDPart FORMAT DH0 NAME=Work FORCE
+HDPart FORMAT DH1 NAME=Games FORCE
+```
 
 ## Credits & attribution
 
