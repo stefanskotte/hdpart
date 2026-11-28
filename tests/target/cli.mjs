@@ -13,7 +13,7 @@ import { copyFileSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSyn
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { Emu, sleep } from './emu.mjs';
-import { readRdb } from './rdbcheck.mjs';
+import { readRdb, partInfo } from './rdbcheck.mjs';
 import { recordFailure } from './faillog.mjs';
 
 const ROOT = path.resolve(path.dirname(new URL(import.meta.url).pathname), '../..');
@@ -27,6 +27,7 @@ const KICKSTARTS = {
   ks32: { label: 'KS 3.2', rom: process.env.KS32_ROM || `${ROMS}/kicka1200.rom`, machine: A1200 },
 };
 const MiB = 1 << 20;
+const HANDLER = process.env.HDPART_TEST_FS || `${ROOT}/amiga_hd/pfs3aio`;
 
 function eq(a, b, what) { if (a !== b) throw new Error(`${what}: expected ${JSON.stringify(b)}, got ${JSON.stringify(a)}`); }
 function ok(c, what) { if (!c) throw new Error(what); }
@@ -36,6 +37,7 @@ function has(text, s, what) { ok(text.includes(s), `${what}: no "${s}" in:\n${te
 // A part with `vol` is formatted with xdftool and gets the files; the others stay blank.
 function makeCard(card, bytes, parts) {
   rmSync(card, { force: true });
+  if (!parts.length) { const fd = openSync(card, 'w'); if (bytes) writeSync(fd, Buffer.alloc(1), 0, 1, bytes - 1); closeSync(fd); return; }
   const pct = Math.floor(100 / parts.length);
   const add = parts.flatMap((p) => ['+', 'add', `size=${pct}%`, `name=${p.dev}`, 'dostype=ffs+intl', ...(p.bootable ? ['bootable=1', `pri=${p.pri ?? 0}`] : [])]);
   execFileSync('rdbtool', [card, 'create', `size=${bytes}`, '+', 'init', ...add], { stdio: 'pipe' });
@@ -83,23 +85,23 @@ class CliSuite {
     this.results = [];
   }
 
-  prepare({ boot, startup, cardParts, bootFromCard }) {
+  prepare({ startup, cardParts, bootFromCard, cardBytes = 24 * MiB, controller = 'uae', machine }) {
     rmSync(this.dir, { recursive: true, force: true });
     for (const d of ['boot/s', 'log', 'shots']) mkdirSync(`${this.dir}/${d}`, { recursive: true });
     copyFileSync(`${ROOT}/out/HDPart.exe`, `${this.dir}/boot/HDPart`);
+    if (existsSync(HANDLER)) copyFileSync(HANDLER, `${this.dir}/boot/pfs3aio`);
     writeFileSync(`${this.dir}/boot/s/startup-sequence`, startup);
     this.card = `${this.dir}/card.hdf`;
-    makeCard(this.card, 24 * MiB, cardParts(this.dir));
+    makeCard(this.card, cardBytes, cardParts(this.dir));
     copyFileSync(this.card, `${this.dir}/card-before.hdf`);
     this.cfg = `${this.dir}/test.uae`;
     writeFileSync(this.cfg, [
-      'use_gui=no', `kickstart_rom_file=${this.ks.rom}`, ...this.ks.machine, 'nr_floppies=1', 'sound_output=none',
+      'use_gui=no', `kickstart_rom_file=${this.ks.rom}`, ...(machine || this.ks.machine), 'nr_floppies=1', 'sound_output=none',
       ...(bootFromCard ? [] : [`filesystem2=ro,TESTBOOT:TESTBOOT:${this.dir}/boot,0`]),
       `filesystem2=rw,LOG:LOG:${this.dir}/log,-128`,
-      `hardfile2=rw,:${this.card},0,0,0,512,${bootFromCard ? 0 : -128},,uae`, '',
+      `hardfile2=rw,:${this.card},0,0,0,512,${bootFromCard ? 0 : -128},,${controller}`, '',
     ].join('\n'));
     this.e = new Emu(this.cfg, ELF, `${this.dir}/emulator.log`);
-    void boot;
   }
 
   log(name) { const f = `${this.dir}/log/${name}`; return existsSync(f) ? readFileSync(f, 'latin1') : ''; }
@@ -200,7 +202,7 @@ async function commands(key, ks) {
     eq(s.log('quiet.txt'), '', 'QUIET with nothing wrong');
     has(s.log('quietbad.txt'), 'no partition named DH9', 'QUIET still reports errors');
     has(s.log('template.txt'), 'PART/A', 'template');
-    has(s.log('bogus.txt'), 'HDPart LIST', 'usage');
+    has(s.log('bogus.txt'), 'LIST [DRIVER=]', 'usage');
   });
   await s.step('Only the intended bytes of the PART blocks changed', () => {
     const before = readRdb(`${s.dir}/card-before.hdf`), after = readRdb(s.card);
@@ -223,7 +225,8 @@ async function reboot(key, ks) {
   const s = new CliSuite(key, ks, 'reboot');
   s.prepare({
     bootFromCard: true,
-    startup: 'FailAt 21\nHDPart >>LOG:boot.txt BOOTPRI DH0=2 DH1=0 REBOOT\nEcho >>LOG:boot.txt rc $RC\nEcho >LOG:done done\n',
+    startup: 'FailAt 21\nHDPart >>LOG:boot.txt DELETE DH1 FORCE\nEcho >>LOG:boot.txt del $RC\n' +
+      'HDPart >>LOG:boot.txt BOOTPRI DH0=2 DH1=0 REBOOT\nEcho >>LOG:boot.txt rc $RC\nEcho >LOG:done done\n',
     cardParts: (dir) => [
       { dev: 'DH0', bootable: true, pri: 10, vol: 'CardBoot', files: { HDPart: `${ROOT}/out/HDPart.exe`, 's/startup-sequence': `${dir}/boot/s/startup-sequence` } },
       { dev: 'DH1', vol: 'Work' },
@@ -241,6 +244,8 @@ async function reboot(key, ks) {
       eq((log.match(/Rebooting/g) || []).length, 1, 'reboots');
       eq((log.match(/boot priority already 2/g) || []).length, 1, 'second boot finds nothing to change');
       has(log, 'rc 0', 'second boot return code');
+      eq((log.match(/you booted from/g) || []).length, 2, 'layout change refused on the boot disk, both boots');
+      eq((log.match(/^del 10$/gm) || []).length, 2, 'DELETE return code on the boot disk');
     });
   } finally { await s.e.stop(); }
   await s.step('Only DH0 boot priority changed on the card', () => {
@@ -253,13 +258,126 @@ async function reboot(key, ks) {
   return s.results;
 }
 
+// Every layout command on a blank card, formatting included, then the refusals once
+// partitions are mounted.
+async function layout(key, ks) {
+  const s = new CliSuite(key, ks, 'layout');
+  const D = 'DRIVER=uaehf.device UNIT=2';
+  s.prepare({
+    startup: ['FailAt 21\n',
+      run('initnf', `INIT ${D}`),
+      run('splittest', `SPLIT ${D} COUNT=3 TEST`),
+      run('split', `SPLIT ${D} COUNT=3 FORCE`),
+      run('delete', 'DELETE DH2 FORCE'),
+      run('resize', 'RESIZE DH1 SIZE=3 FORCE'),
+      run('addbig', `ADD ${D} NAME=Games SIZE=500 FORCE`),
+      run('add', `ADD ${D} NAME=Games SIZE=4 BOOTPRI=-5 MAXTRANSFER=SCSI FORCE`),
+      run('add2', `ADD ${D} FORCE`),
+      run('fsadd', `FILESYSTEM ADD ${D} FILE=SYS:pfs3aio FORCE`),
+      run('fslist', `FILESYSTEM LIST ${D}`),
+      run('setfs', 'SET Games FS=PFS3'),
+      run('fsrmused', `FILESYSTEM REMOVE ${D} DOSTYPE=PFS3 FORCE`),
+      run('fmtnf', 'FORMAT DH0'),
+      run('fmt0', 'FORMAT DH0 NAME=Sys FORCE'),
+      run('fmtg', 'FORMAT Games NAME=Play FORCE'),
+      'Echo >DH0:hello hi\nEcho >>LOG:rc.txt echo $RC\n',
+      run('initmnt', `INIT ${D} FORCE`),
+      run('delmnt', 'DELETE DH0 FORCE'),
+      run('resizemnt', 'RESIZE Games SIZE=2 FORCE'),
+      run('loadbad', 'LOADDRIVER SYS:s/startup-sequence'),
+      run('list', 'LIST'),
+      'Echo >LOG:done done\n'].join(''),
+    cardParts: () => [],
+  });
+  try {
+    await s.step('Boot and run the script', async () => { await s.e.start(); await s.waitDone(400000); });
+    await sleep(5000);                       // let the new volumes write out
+  } finally { await s.e.stop(); }
+  const rc = s.rc();
+  await s.step('Return codes', () => {
+    const want = { initnf: 10, splittest: 5, split: 5, delete: 5, resize: 5, addbig: 10, add: 5, add2: 5, fsadd: 5, fslist: 0,
+      setfs: 5, fsrmused: 10, fmtnf: 10, fmt0: 5, fmtg: 5, echo: 0, initmnt: 10, delmnt: 10, resizemnt: 10, loadbad: 10, list: 0 };
+    for (const [k, v] of Object.entries(want)) eq(rc[k], v, `${k} return code`);
+  });
+  await s.step('What the commands said', () => {
+    has(s.log('initnf.txt'), 'add FORCE', 'INIT without FORCE');
+    has(s.log('splittest.txt'), 'nothing was written', 'SPLIT TEST');
+    has(s.log('addbig.txt'), "doesn't fit", 'ADD too big');
+    has(s.log('fslist.txt'), 'PFS\\3', 'FILESYSTEM LIST');
+    has(s.log('fsrmused.txt'), 'Games uses that filesystem', 'REMOVE in use');
+    has(s.log('initmnt.txt'), 'is mounted as', 'INIT with mounted partitions');
+    has(s.log('delmnt.txt'), 'is mounted as', 'DELETE mounted');
+    has(s.log('resizemnt.txt'), 'is mounted as', 'RESIZE mounted');
+    has(s.log('loadbad.txt'), 'driver', 'LOADDRIVER refused');
+  });
+  await s.step('The card: table, embedded handler and volumes', () => {
+    const r = readRdb(s.card);
+    eq(r.parts.map((p) => p.name).join(), 'DH0,DH1,Games,DH2', 'partitions');
+    ok(r.parts[1].high - r.parts[1].low + 1 < r.parts[0].high - r.parts[0].low + 1, 'DH1 is smaller than DH0 after RESIZE');
+    eq(r.parts[2].dosType, 0x50465303, 'Games filesystem'); eq(r.parts[2].bootPri, -5, 'Games boot priority');
+    eq(r.parts[2].maxTransfer, 0x00FFFFFF, 'Games MaxTransfer');
+    eq(r.parts[3].high, r.hiCyl, 'ADD with no SIZE fills the rest');
+    eq(r.fs.length, 1, 'embedded filesystems'); eq(r.fs[0].dosType, 0x50465303, 'embedded DosType');
+    ok(r.fs[0].seg.subarray(0, readFileSync(HANDLER).length).equals(readFileSync(HANDLER)), 'embedded handler byte-exact');
+    const p0 = partInfo(s.card, r, r.parts[0]), pg = partInfo(s.card, r, r.parts[2]);
+    eq((p0.magic >>> 8).toString(16), '444f53', 'DH0 DOS signature'); ok(p0.hasLabel('Sys'), 'DH0 label');
+    eq((pg.magic >>> 8).toString(16), '504653', 'Games PFS signature'); ok(pg.hasLabel('Play'), 'Games label');
+  });
+  return s.results;
+}
+
+// QUICKSETUP on emulated IDE. An A500+ has no IDE port, so KS 2.04 must refuse.
+async function quick(key, ks) {
+  const s = new CliSuite(key, ks, 'quick');
+  const ide = key !== 'ks204';
+  s.prepare({
+    startup: ['FailAt 21\n',
+      run('qtest', 'QUICKSETUP WORK TEST'),
+      run('qnf', 'QUICKSETUP WORK'),
+      run('qrun', 'QUICKSETUP WORK GAMES FORCE'),
+      run('list', 'LIST'),
+      'Echo >LOG:done done\n'].join(''),
+    cardParts: () => [], cardBytes: 256 * MiB, controller: ide ? 'ide0' : 'uae',
+  });
+  try {
+    await s.step('Boot and run the script', async () => { await s.e.start(); await s.waitDone(600000); });
+    await sleep(5000);
+  } finally { await s.e.stop(); }
+  const rc = s.rc();
+  if (!ide) {
+    await s.step('Refused on a machine without an IDE port', () => {
+      eq(rc.qtest, 10, 'QUICKSETUP TEST'); eq(rc.qrun, 10, 'QUICKSETUP FORCE');
+      has(s.log('qrun.txt'), 'Quick setup:', 'refusal text');
+      eq(readFileSync(s.card).some((b) => b !== 0), false, 'card untouched');
+    });
+    return s.results;
+  }
+  await s.step('Return codes', () => { eq(rc.qtest, 5, 'TEST'); eq(rc.qnf, 10, 'without FORCE'); eq(rc.qrun, 5, 'run'); });
+  await s.step('What it said', () => {
+    has(s.log('qtest.txt'), 'It becomes:', 'TEST layout');
+    has(s.log('qtest.txt'), 'nothing was written', 'TEST');
+    has(s.log('qrun.txt'), 'The card is ready', 'run');
+  });
+  await s.step('The card: three partitions, formatted and labelled', () => {
+    const r = readRdb(s.card);
+    eq(r.parts.map((p) => p.name).join(), 'DH0,DH1,DH2', 'partitions');
+    ['System', 'Work', 'Games'].forEach((v, i) => {
+      const p = partInfo(s.card, r, r.parts[i]);
+      eq((p.magic >>> 8).toString(16), '444f53', `${v} DOS signature`); ok(p.hasLabel(v), `${v} label`);
+    });
+  });
+  return s.results;
+}
+
 const keys = process.argv.slice(2).filter((k) => KICKSTARTS[k]);
 const summary = [];
 let failed = 0;
 for (const key of keys.length ? keys : Object.keys(KICKSTARTS)) {
   const ks = KICKSTARTS[key];
   if (!existsSync(ks.rom)) { console.log(`${ks.label}: no ROM at ${ks.rom}, skipped`); continue; }
-  for (const [name, fn] of [['commands', commands], ['reboot', reboot]]) {
+  const only = (process.env.CLI_ONLY || '').split(',').filter(Boolean);
+  for (const [name, fn] of [['commands', commands], ['reboot', reboot], ['layout', layout], ['quick', quick]]) {
+    if (only.length && !only.includes(name)) continue;
     console.log(`${ks.label}: ${name}`);
     let res = [];
     try { res = await fn(key, ks); } catch (err) { res = [{ name, pass: false, err: err.message }]; }

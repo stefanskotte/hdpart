@@ -19,6 +19,12 @@
 #include "discover.h"
 #include "safety.h"
 #include "fsres.h"
+#include "ops.h"
+#include "format.h"
+#include "fsload.h"
+#include "driver.h"
+#include "quick.h"
+#include "gui.h"
 
 #define RC_SAME    0
 #define RC_WRITTEN 5
@@ -402,6 +408,40 @@ static int yesno(const char *s, uint8_t *out)
     return 0;
 }
 
+/* The settings SET and ADD share, parsed into pp: BOOTABLE, BOOTPRI, MAXTRANSFER,
+   MASK, BUFFERS, BUFMEM (each may be 0). Returns 0, or RC_REFUSED after saying why. */
+static int settings(const char *bootable, const char *bootpri, const char *maxt, const char *mask,
+                    const char *buf, const char *mem, RdbPartPatch *pp)
+{
+    uint32_t v;
+    if (bootable) {
+        if (!yesno(bootable, &pp->bootable)) return refuse("BOOTABLE takes YES or NO.", 0, 0);
+        pp->set |= RDB_PP_BOOTABLE;
+    }
+    if (bootpri) {
+        int32_t bp;
+        if (!cli_parse_int(bootpri, &bp) || bp < -128 || bp > 127) return refuse("BOOTPRI takes a number from -128 to 127.", 0, 0);
+        pp->set |= RDB_PP_BOOTPRI; pp->boot_pri = bp;
+    }
+    if (maxt) {
+        if (!presets_parse(PRESET_MAXT, maxt, &v) || !v) return refuse("MAXTRANSFER takes a number, or IDE-SAFE, SCSI or NO-LIMIT.", 0, 0);
+        pp->set |= RDB_PP_MAXTRANSFER; pp->maxtransfer = v;
+    }
+    if (mask) {
+        if (!presets_parse(PRESET_MASK, mask, &v)) return refuse("MASK takes a number, or DEFAULT, ZORRO-II-DMA, NO-MASK or LONG-ALIGNED.", 0, 0);
+        pp->set |= RDB_PP_MASK; pp->mask = v;
+    }
+    if (buf) {
+        if (!presets_parse(PRESET_BUF, buf, &v) || v < 1u) return refuse("BUFFERS takes a number of 1 or more, or DEFAULT, LOW-MEMORY or MORE-CACHE.", 0, 0);
+        pp->set |= RDB_PP_BUFFERS; pp->num_buffers = v;
+    }
+    if (mem) {
+        if (!presets_parse(PRESET_MEM, mem, &v)) return refuse("BUFMEM takes a number, or ANY or CHIP.", 0, 0);
+        pp->set |= RDB_PP_BUFMEM; pp->bufmemtype = v;
+    }
+    return 0;
+}
+
 /* Say what changed, one field at a time: "boot priority 0 -> 3". */
 static int g_said;
 static void said(const char *what)
@@ -472,31 +512,9 @@ static int cmd_set(const char *rest)
         }
         pp.set |= RDB_PP_DOSTYPE; pp.dos_type = v;
     }
-    if (a[S_BOOTABLE]) {
-        if (!yesno((const char *)a[S_BOOTABLE], &pp.bootable)) { parse_done(); return refuse("BOOTABLE takes YES or NO.", 0, 0); }
-        pp.set |= RDB_PP_BOOTABLE;
-    }
-    if (a[S_BOOTPRI]) {
-        int32_t bp;
-        if (!cli_parse_int((const char *)a[S_BOOTPRI], &bp) || bp < -128 || bp > 127) { parse_done(); return refuse("BOOTPRI takes a number from -128 to 127.", 0, 0); }
-        pp.set |= RDB_PP_BOOTPRI; pp.boot_pri = bp;
-    }
-    if (a[S_MAXT]) {
-        if (!presets_parse(PRESET_MAXT, (const char *)a[S_MAXT], &v) || !v) { parse_done(); return refuse("MAXTRANSFER takes a number, or IDE-SAFE, SCSI or NO-LIMIT.", 0, 0); }
-        pp.set |= RDB_PP_MAXTRANSFER; pp.maxtransfer = v;
-    }
-    if (a[S_MASK]) {
-        if (!presets_parse(PRESET_MASK, (const char *)a[S_MASK], &v)) { parse_done(); return refuse("MASK takes a number, or DEFAULT, ZORRO-II-DMA, NO-MASK or LONG-ALIGNED.", 0, 0); }
-        pp.set |= RDB_PP_MASK; pp.mask = v;
-    }
-    if (a[S_BUF]) {
-        if (!presets_parse(PRESET_BUF, (const char *)a[S_BUF], &v) || v < 1u) { parse_done(); return refuse("BUFFERS takes a number of 1 or more, or DEFAULT, LOW-MEMORY or MORE-CACHE.", 0, 0); }
-        pp.set |= RDB_PP_BUFFERS; pp.num_buffers = v;
-    }
-    if (a[S_MEM]) {
-        if (!presets_parse(PRESET_MEM, (const char *)a[S_MEM], &v)) { parse_done(); return refuse("BUFMEM takes a number, or ANY or CHIP.", 0, 0); }
-        pp.set |= RDB_PP_BUFMEM; pp.bufmemtype = v;
-    }
+    rc = settings((const char *)a[S_BOOTABLE], (const char *)a[S_BOOTPRI], (const char *)a[S_MAXT],
+                  (const char *)a[S_MASK], (const char *)a[S_BUF], (const char *)a[S_MEM], &pp);
+    if (rc) { parse_done(); return rc; }
     if (!pp.set) { parse_done(); return refuse("nothing to set. Try HDPart SET ? for the options.", 0, 0); }
 
     r = patch(&t, &pp, !a[S_TEST], &changed);
@@ -602,17 +620,517 @@ static int cmd_bootpri(const char *rest)
     return RC_WRITTEN;
 }
 
+/* ==== Release 2: commands that change the layout ====
+   Each reads the disk's table into g_m, changes it the way the window does, and
+   writes it with ops_write_verified, the window's own Save path. Writing needs
+   FORCE; TEST shows the result instead. The disk you booted from is refused, and
+   so is a mounted partition that would be removed, moved or resized. */
+
+/* Refuse the disk the system booted from. Returns 0 or RC_REFUSED. */
+static int not_boot_disk(const char *drv, uint32_t unit)
+{
+    static char names[8][8];
+    int n = 0;
+    if (safety_classify(drv, unit, names, 8, &n) != DEV_BOOT) return 0;
+    g_mute = 0;
+    o_s("HDPart: you booted from "); o_disk(drv, unit);
+    o_s(". Changing its partition layout\nfrom the command line is refused. Use the window, "
+        "or boot from another disk.\nNothing was changed.\n");
+    return RC_REFUSED;
+}
+
+/* Refuse a partition that is mounted. Returns 0 or RC_REFUSED. */
+static int not_mounted(const char *drv, uint32_t unit, const RdbPartition *p, const char *doing)
+{
+    char live[8];
+    if (!safety_partition_mounted(drv, unit, p->low_cyl, p->high_cyl, live)) return 0;
+    g_mute = 0;
+    o_s("HDPart: "); o_s(p->name); o_s(" is mounted as "); o_s(live); o_s(":, so it can't be ");
+    o_s(doing); o_s(" from the\ncommand line. Use the window, or boot without it. Nothing was changed.\n");
+    return RC_REFUSED;
+}
+
+/* Read a disk's table into g_m. A disk with no table gets an empty one from its
+   geometry when blank_ok, as the window does. Returns 0 or RC_REFUSED. */
+static int disk_model(const char *drv, uint32_t unit, int blank_ok)
+{
+    int r = read_table(drv, unit);
+    if (r == RDB_OK) return 0;
+    if (r == RDB_ERR_NO_RDB && blank_ok) {
+        static DeviceInfo geo;
+        DeviceHandle *h = dev_open(drv, unit);
+        if (h) {
+            geo.has_media = 0;
+            dev_geometry(h, &geo);
+            dev_close(h);
+            if (geo.has_media && geo.cylinders > 0) {
+                rdb_model_free(&g_m);
+                rdb_init_model(&g_m, geo.cylinders, geo.heads, geo.sectors);
+                scopy(g_m_drv, drv, sizeof(g_m_drv));
+                g_m_unit = unit;
+                g_m_ok = 1;
+                return 0;
+            }
+        }
+        g_mute = 0;
+        o_s("HDPart: "); o_disk(drv, unit); o_s(" has no media, or no geometry.\n");
+        return RC_REFUSED;
+    }
+    g_mute = 0;
+    o_s("HDPart: "); o_disk(drv, unit);
+    o_s(r == RDB_ERR_NO_RDB ? " has no partition table. HDPart INIT makes one.\n"
+                            : ": its partition table can't be read.\n");
+    return RC_REFUSED;
+}
+
+/* Write g_m to the disk, or with TEST show it. Returns the DOS return code. */
+static int write_layout(const char *drv, uint32_t unit, int force, int test)
+{
+    int wv;
+    g_m.setup_pending = 0;          /* edited by hand now, as the window's Save does */
+    if (rdb_validate(&g_m) != RDB_OK) return refuse("the new layout isn't valid.", 0, 0);
+    if (test) {
+        o_s("TEST: "); o_disk(drv, unit); o_s(" would get this table, but nothing was written:\n");
+        list_table();
+        return RC_WRITTEN;
+    }
+    if (!force) return refuse("this rewrites the partition table: add FORCE to go ahead, or TEST to see the result.", 0, 0);
+    wv = ops_write_verified(drv, unit, &g_m, 0);
+    if (wv == WV_OK) {
+        o_s("Written and verified: "); o_disk(drv, unit); o_s("\n");
+        list_table();
+        return RC_WRITTEN;
+    }
+    g_mute = 0;
+    if (wv == WV_NO_DEVICE) { o_s("HDPart: could not open the device. Nothing was written.\n"); return RC_REFUSED; }
+    if (wv == WV_NO_SPACE) { o_s("HDPart: the embedded filesystems don't fit the reserved area. Nothing was written.\n"); return RC_REFUSED; }
+    o_s("HDPart: WRITE FAILED or the table read back differs. The disk's table may be inconsistent.\n");
+    return RC_FAILED;
+}
+
+/* Lowest DH<n> not in this table and not mounted anywhere. */
+static void auto_name(char *out)
+{
+    const MountedPart *mp;
+    int nm = safety_live_list(&mp), n, i, taken;
+    for (n = 0; n < 100; n++) {
+        int p = 0;
+        out[p++] = 'D'; out[p++] = 'H';
+        if (n >= 10) out[p++] = (char)('0' + n / 10);
+        out[p++] = (char)('0' + n % 10);
+        out[p] = 0;
+        taken = 0;
+        for (i = 0; i < g_m.num_parts && !taken; i++) taken = cli_name_eq(g_m.parts[i].name, out);
+        for (i = 0; i < nm && !taken; i++) taken = cli_name_eq(mp[i].name, out);
+        if (!taken) return;
+    }
+}
+
+/* A name for a new or renamed partition: valid, and not used in this table or by
+   a mounted device. Returns 0 or RC_REFUSED. */
+static int name_free(const char *nm, int skip)
+{
+    const MountedPart *mp;
+    int nm_n, i;
+    if (!cli_name_ok(nm)) return refuse("a partition name is 1 to 31 characters, without : / or spaces.", 0, 0);
+    for (i = 0; i < g_m.num_parts; i++)
+        if (i != skip && cli_name_eq(g_m.parts[i].name, nm)) return refuse("another partition on this disk is called ", nm, ".");
+    nm_n = safety_live_list(&mp);
+    for (i = 0; i < nm_n; i++)
+        if (cli_name_eq(mp[i].name, nm)) return refuse("a mounted device is already called ", nm, ".");
+    return 0;
+}
+
+/* A filesystem for a new partition: ROM, or embedded on this disk. */
+static int fs_usable(const char *s, uint32_t *dt)
+{
+    if (!presets_parse_fs(s, dt)) return refuse("unknown filesystem ", s, ". Use e.g. FFS-INTL, OFS, PFS3 or 0x444F5303.");
+    if (!presets_is_rom_fs(*dt) && !fsres_find_embedded(&g_m, *dt)) {
+        char dl[12]; presets_dostype_label(dl, *dt);
+        return refuse("there's no ", dl, " handler on this disk. Add it first with HDPart FILESYSTEM ADD.");
+    }
+    return 0;
+}
+
+static void apply_settings(RdbPartition *p, const RdbPartPatch *pp)
+{
+    if (pp->set & RDB_PP_BOOTABLE)    { p->bootable = pp->bootable; p->flags = (p->flags & ~RDB_PBFF_BOOTABLE) | (pp->bootable ? RDB_PBFF_BOOTABLE : 0u); }
+    if (pp->set & RDB_PP_BOOTPRI)     p->boot_pri = pp->boot_pri;
+    if (pp->set & RDB_PP_MAXTRANSFER) p->maxtransfer = pp->maxtransfer;
+    if (pp->set & RDB_PP_MASK)        p->mask = pp->mask;
+    if (pp->set & RDB_PP_BUFFERS)     p->num_buffers = pp->num_buffers;
+    if (pp->set & RDB_PP_BUFMEM)      p->bufmemtype = pp->bufmemtype;
+}
+
+static int32_t opt_unit(LONG a) { return a ? (int32_t)*(LONG *)a : -1; }
+
+/* ---- INIT ---- */
+static const char T_INIT[] = "DRIVER/A/K,UNIT/A/K/N,FORCE/S,TEST/S";
+
+static int cmd_init(const char *rest)
+{
+    LONG a[4] = { 0, 0, 0, 0 };
+    static DeviceInfo geo;
+    const char *drv;
+    uint32_t unit;
+    DeviceHandle *h;
+    int rc, i;
+    if (!parse(T_INIT, a, rest)) return RC_REFUSED;
+    drv = (const char *)a[0]; unit = (uint32_t)*(LONG *)a[1];
+    rc = not_boot_disk(drv, unit);
+    if (!rc && read_table(drv, unit) == RDB_OK)
+        for (i = 0; i < g_m.num_parts && !rc; i++) rc = not_mounted(drv, unit, &g_m.parts[i], "erased");
+    if (rc) { parse_done(); return rc; }
+    h = dev_open(drv, unit);
+    geo.has_media = 0;
+    if (h) { dev_geometry(h, &geo); dev_close(h); }
+    if (!h || !geo.has_media || !geo.cylinders) { parse_done(); return refuse("that disk has no media, or no geometry.", 0, 0); }
+    rdb_model_free(&g_m);
+    rdb_init_model(&g_m, geo.cylinders, geo.heads, geo.sectors);
+    scopy(g_m_drv, drv, sizeof(g_m_drv)); g_m_unit = unit; g_m_ok = 1;
+    rc = write_layout(drv, unit, a[2] != 0, a[3] != 0);
+    parse_done();
+    return rc;
+}
+
+/* ---- ADD ---- */
+static const char T_ADD[] =
+    "DRIVER/A/K,UNIT/A/K/N,NAME/K,SIZE/K,FS/K,BOOTABLE/K,BOOTPRI/K,MAXTRANSFER/K,MASK/K,BUFFERS/K,BUFMEM/K,FORCE/S,TEST/S";
+enum { A_DRIVER, A_UNIT, A_NAME, A_SIZE, A_FS, A_BOOTABLE, A_BOOTPRI, A_MAXT, A_MASK, A_BUF, A_MEM, A_FORCE, A_TEST, A_N };
+
+static int cmd_add(const char *rest)
+{
+    LONG a[A_N];
+    RdbPartPatch pp;
+    char name[RDB_NAME_LEN];
+    const char *drv;
+    uint32_t unit, gs, ge, dt = RDB_DOSTYPE_FFS_INTL;
+    int rc, i, idx;
+    for (i = 0; i < A_N; i++) a[i] = 0;
+    for (i = 0; i < (int)sizeof(pp); i++) ((char *)&pp)[i] = 0;
+    if (!parse(T_ADD, a, rest)) return RC_REFUSED;
+    drv = (const char *)a[A_DRIVER]; unit = (uint32_t)*(LONG *)a[A_UNIT];
+    rc = not_boot_disk(drv, unit);
+    if (!rc) rc = disk_model(drv, unit, 1);
+    if (!rc && !rdb_largest_free_gap(&g_m, &gs, &ge)) rc = refuse("there's no free space on that disk.", 0, 0);
+    if (!rc) {
+        if (a[A_NAME]) { scopy(name, (const char *)a[A_NAME], sizeof(name)); rc = name_free(name, -1); }
+        else auto_name(name);
+    }
+    if (!rc && a[A_FS]) rc = fs_usable((const char *)a[A_FS], &dt);
+    if (!rc) rc = settings((const char *)a[A_BOOTABLE], (const char *)a[A_BOOTPRI], (const char *)a[A_MAXT],
+                           (const char *)a[A_MASK], (const char *)a[A_BUF], (const char *)a[A_MEM], &pp);
+    if (rc) { parse_done(); return rc; }
+    if (a[A_SIZE]) {
+        int32_t mb;
+        if (!cli_parse_int((const char *)a[A_SIZE], &mb) || mb < 1) { parse_done(); return refuse("SIZE takes a number of MB, 1 or more.", 0, 0); }
+        idx = rdb_add_partition_at(&g_m, name, gs, (uint32_t)mb, dt);
+        if (idx >= 0 && g_m.parts[idx].high_cyl > ge) { rdb_delete_partition(&g_m, idx); idx = RDB_ERR_NO_SPACE; }
+        if (idx < 0) {
+            g_mute = 0;
+            o_s("HDPart: "); o_u((uint32_t)mb); o_s(" MB doesn't fit: the largest free space is ");
+            o_u(rdb_cyls_to_mb(ge - gs + 1u, g_m.cyl_blocks, g_m.block_bytes));
+            o_s(" MB. Nothing was changed.\n");
+            parse_done(); return RC_REFUSED;
+        }
+    } else {
+        idx = rdb_add_partition_cyl(&g_m, name, gs, ge, dt);
+        if (idx < 0) { parse_done(); return refuse("the partition could not be added.", 0, 0); }
+    }
+    apply_settings(&g_m.parts[idx], &pp);
+    rc = write_layout(drv, unit, a[A_FORCE] != 0, a[A_TEST] != 0);
+    if (rc == RC_WRITTEN && !a[A_TEST]) { o_s("Format it with HDPart FORMAT "); o_s(name); o_s(" FORCE.\n"); }
+    parse_done();
+    return rc;
+}
+
+/* ---- DELETE ---- */
+static const char T_DELETE[] = "PART/A,DRIVER/K,UNIT/K/N,FORCE/S,TEST/S";
+
+static int cmd_delete(const char *rest)
+{
+    LONG a[5] = { 0, 0, 0, 0, 0 };
+    Target t;
+    int rc;
+    if (!parse(T_DELETE, a, rest)) return RC_REFUSED;
+    rc = resolve((const char *)a[0], (const char *)a[1], opt_unit(a[2]), &t);
+    if (!rc) rc = not_boot_disk(t.driver, t.unit);
+    if (!rc) rc = not_mounted(t.driver, t.unit, &t.part, "deleted");
+    if (!rc) {
+        rdb_delete_partition(&g_m, t.index);
+        rc = write_layout(t.driver, t.unit, a[3] != 0, a[4] != 0);
+    }
+    parse_done();
+    return rc;
+}
+
+/* ---- RESIZE ---- */
+static const char T_RESIZE[] = "PART/A,SIZE/A,DRIVER/K,UNIT/K/N,START/S,FORCE/S,TEST/S";
+
+static int cmd_resize(const char *rest)
+{
+    LONG a[7] = { 0, 0, 0, 0, 0, 0, 0 };
+    Target t;
+    int32_t mb;
+    uint32_t lo, hi, cur, maxc, cyls, nl, nh;
+    int rc;
+    if (!parse(T_RESIZE, a, rest)) return RC_REFUSED;
+    if (!cli_parse_int((const char *)a[1], &mb) || mb < 1) { parse_done(); return refuse("SIZE takes a number of MB, 1 or more.", 0, 0); }
+    rc = resolve((const char *)a[0], (const char *)a[2], opt_unit(a[3]), &t);
+    if (!rc) rc = not_boot_disk(t.driver, t.unit);
+    if (!rc) rc = not_mounted(t.driver, t.unit, &t.part, "resized");
+    if (rc) { parse_done(); return rc; }
+    lo = t.part.low_cyl; hi = t.part.high_cyl; cur = hi - lo + 1u;
+    /* as the Resize dialog: the end edge moves into the gap after it, or with
+       START the start edge moves into the gap before it */
+    maxc = a[4] ? hi - rdb_gap_start_before(&g_m, t.index) + 1u : rdb_gap_end_after(&g_m, t.index) - lo;
+    cyls = rdb_resize_cyls((uint32_t)mb, cur, maxc, g_m.cyl_blocks, g_m.block_bytes);
+    if (a[4]) { nh = hi; nl = hi - cyls + 1u; } else { nl = lo; nh = lo + cyls - 1u; }
+    if (nl == lo && nh == hi) {
+        o_s(t.part.name); o_s(": already that size, nothing written.\n");
+        parse_done(); return RC_SAME;
+    }
+    if (rdb_resize_cyl(&g_m, t.index, nl, nh) != RDB_OK) { parse_done(); return refuse("it can't be resized to that.", 0, 0); }
+    rc = write_layout(t.driver, t.unit, a[5] != 0, a[6] != 0);
+    if (rc == RC_WRITTEN) { o_s("Its data is lost: format "); o_s(t.part.name); o_s(" before using it.\n"); }
+    parse_done();
+    return rc;
+}
+
+/* ---- SPLIT ---- */
+static const char T_SPLIT[] = "DRIVER/A/K,UNIT/A/K/N,COUNT/A/N,FS/K,FORCE/S,TEST/S";
+
+static int cmd_split(const char *rest)
+{
+    LONG a[6] = { 0, 0, 0, 0, 0, 0 };
+    const char *drv;
+    uint32_t unit, gs, ge, dt = RDB_DOSTYPE_FFS_INTL;
+    int32_t count;
+    int rc, r;
+    if (!parse(T_SPLIT, a, rest)) return RC_REFUSED;
+    drv = (const char *)a[0]; unit = (uint32_t)*(LONG *)a[1]; count = (int32_t)*(LONG *)a[2];
+    rc = not_boot_disk(drv, unit);
+    if (!rc) rc = disk_model(drv, unit, 1);
+    if (!rc && (count < 1 || count > RDB_MAX_PARTS)) rc = refuse("COUNT takes a number from 1 to 16.", 0, 0);
+    if (!rc && !rdb_largest_free_gap(&g_m, &gs, &ge)) rc = refuse("there's no free space on that disk.", 0, 0);
+    if (!rc && a[3]) rc = fs_usable((const char *)a[3], &dt);
+    if (rc) { parse_done(); return rc; }
+    r = rdb_split_range(&g_m, gs, ge, (int)count, dt);
+    if (r != RDB_OK) {
+        parse_done();
+        return refuse(r == RDB_ERR_TOO_MANY ? "that would be more than 16 partitions." : "the free space is too small for that many.", 0, 0);
+    }
+    rc = write_layout(drv, unit, a[4] != 0, a[5] != 0);
+    parse_done();
+    return rc;
+}
+
+/* ---- FORMAT ---- */
+static const char T_FORMAT[] = "PART/A,NAME/K,DRIVER/K,UNIT/K/N,FORCE/S,TEST/S";
+
+static int cmd_format(const char *rest)
+{
+    LONG a[6] = { 0, 0, 0, 0, 0, 0 };
+    Target t;
+    const char *vol;
+    int rc, i;
+    if (!parse(T_FORMAT, a, rest)) return RC_REFUSED;
+    rc = resolve((const char *)a[0], (const char *)a[2], opt_unit(a[3]), &t);
+    if (!rc) {
+        static char names[8][8];
+        int n = 0;
+        if (safety_classify(t.driver, t.unit, names, 8, &n) == DEV_BOOT)
+            rc = refuse("you booted from this disk: formatting it now would corrupt the running\nsystem. Boot from another disk to format this one.", 0, 0);
+    }
+    if (rc) { parse_done(); return rc; }
+    vol = a[1] ? (const char *)a[1] : t.part.name;
+    for (i = 0; vol[i]; i++) if (vol[i] == ':' || vol[i] == '/') break;
+    if (!vol[0] || vol[i] || i > 30) { parse_done(); return refuse("a volume name is 1 to 30 characters, without : or /.", 0, 0); }
+    o_s(t.part.name); o_s(": ");
+    if (t.mounted[0]) { o_s("mounted as "); o_s(t.mounted); o_s(":, its volume is reformatted. "); }
+    o_s("All data on it is lost.\n");
+    if (a[5]) { o_s("TEST: it would be formatted as "); o_s(vol); o_s(". Nothing was written.\n"); parse_done(); return RC_WRITTEN; }
+    if (!a[4]) { parse_done(); return refuse("add FORCE to format it.", 0, 0); }
+    switch (format_partition(t.driver, t.unit, &g_m, t.index, vol)) {
+        case FMT_OK:
+            o_s("Formatted "); o_s(t.part.name); o_s(": as "); o_s(vol); o_s(".\n");
+            rc = RC_WRITTEN; break;
+        case FMT_ERR_NO_HANDLER:
+            rc = refuse("no filesystem handler for this type. Add it with HDPart FILESYSTEM ADD first.", 0, 0); break;
+        default:
+            g_mute = 0;
+            o_s("HDPart: could not format the partition.\n");
+            rc = RC_FAILED; break;
+    }
+    parse_done();
+    return rc;
+}
+
+/* ---- FILESYSTEM ---- */
+static const char T_FS[] = "ACTION/A,DRIVER/A/K,UNIT/A/K/N,FILE/K,DOSTYPE/K,FROMDRIVER/K,FROMUNIT/K/N,FORCE/S,TEST/S";
+enum { F_ACTION, F_DRIVER, F_UNIT, F_FILE, F_DOSTYPE, F_FROMDRV, F_FROMUNIT, F_FORCE, F_TEST, F_N };
+static RdbFileSys g_newfs;                  /* static: holds a whole handler */
+
+static void list_fs(void)
+{
+    int i;
+    if (!g_m.num_fs) { o_s("  (no embedded filesystems)\n"); return; }
+    for (i = 0; i < g_m.num_fs; i++) {
+        const RdbFileSys *f = &g_m.fs[i];
+        char dl[12];
+        int k, used = 0;
+        presets_dostype_label(dl, f->dos_type);
+        for (k = 0; k < g_m.num_parts; k++) if (g_m.parts[k].dos_type == f->dos_type) used++;
+        o_s("  "); o_left(dl, 8); o_s(" v"); o_u(f->version >> 16); o_s("."); o_u(f->version & 0xFFFFu);
+        o_s("  "); o_u(f->seg_len); o_s(" bytes  used by "); o_u((uint32_t)used); o_s(" partition(s)");
+        if (f->name[0]) { o_s("  "); o_s(f->name); }
+        o_s("\n");
+    }
+}
+
+/* Put g_newfs into g_m, replacing one of the same DosType. g_m owns it after. */
+static int fs_take(void)
+{
+    int i;
+    for (i = 0; i < g_m.num_fs; i++)
+        if (g_m.fs[i].dos_type == g_newfs.dos_type) {
+            if (g_m.fs[i].seg_data) rdb_seg_free(g_m.fs[i].seg_data);
+            g_m.fs[i] = g_newfs;
+            g_newfs.seg_data = 0;
+            return 1;
+        }
+    if (g_m.num_fs >= RDB_MAX_FS) return 0;
+    g_m.fs[g_m.num_fs++] = g_newfs;
+    g_newfs.seg_data = 0;
+    return 1;
+}
+
+static int cmd_filesystem(const char *rest)
+{
+    LONG a[F_N];
+    const char *act, *drv;
+    uint32_t unit, dt = 0;
+    int rc, i;
+    for (i = 0; i < F_N; i++) a[i] = 0;
+    if (!parse(T_FS, a, rest)) return RC_REFUSED;
+    act = (const char *)a[F_ACTION]; drv = (const char *)a[F_DRIVER]; unit = (uint32_t)*(LONG *)a[F_UNIT];
+    if (a[F_DOSTYPE] && !presets_parse_fs((const char *)a[F_DOSTYPE], &dt)) {
+        parse_done(); return refuse("unknown DOSTYPE ", (const char *)a[F_DOSTYPE], ". Use e.g. PFS3, SFS0 or 0x50465303.");
+    }
+    if (cli_name_eq(act, "LIST")) {
+        rc = disk_model(drv, unit, 0);
+        if (!rc) { o_disk(drv, unit); o_s(":\n"); list_fs(); }
+        parse_done();
+        return rc;
+    }
+    if (!cli_name_eq(act, "ADD") && !cli_name_eq(act, "COPY") && !cli_name_eq(act, "REMOVE")) {
+        parse_done(); return refuse("FILESYSTEM takes LIST, ADD, COPY or REMOVE, not ", act, ".");
+    }
+    rc = not_boot_disk(drv, unit);
+    if (!rc) rc = disk_model(drv, unit, 1);
+    if (rc) { parse_done(); return rc; }
+
+    if (cli_name_eq(act, "REMOVE")) {
+        int k;
+        if (!a[F_DOSTYPE]) { parse_done(); return refuse("say which with DOSTYPE=.", 0, 0); }
+        for (i = 0; i < g_m.num_fs && g_m.fs[i].dos_type != dt; i++) ;
+        if (i >= g_m.num_fs) { parse_done(); return refuse("no filesystem of that DosType is embedded on this disk.", 0, 0); }
+        for (k = 0; k < g_m.num_parts; k++)
+            if (g_m.parts[k].dos_type == dt) { parse_done(); return refuse(g_m.parts[k].name, " uses that filesystem: change it first.", 0); }
+        if (g_m.fs[i].seg_data) rdb_seg_free(g_m.fs[i].seg_data);
+        for (k = i; k + 1 < g_m.num_fs; k++) g_m.fs[k] = g_m.fs[k + 1];
+        g_m.num_fs--;
+        g_m.fs[g_m.num_fs].seg_data = 0;
+    } else {
+        int r;
+        for (i = 0; i < (int)sizeof(g_newfs); i++) ((char *)&g_newfs)[i] = 0;
+        if (cli_name_eq(act, "ADD")) {
+            if (!a[F_FILE]) { parse_done(); return refuse("say which file with FILE=.", 0, 0); }
+            r = fsload_from_file((const char *)a[F_FILE], &g_newfs);
+            if (r == FSL_OK && dt) g_newfs.dos_type = dt;
+        } else {
+            if (!a[F_FROMDRV] || !a[F_FROMUNIT]) { parse_done(); return refuse("say which disk to copy from with FROMDRIVER= and FROMUNIT=.", 0, 0); }
+            r = FSL_ENOFS;
+            for (i = 0; i < RDB_MAX_FS; i++) {
+                r = fsload_from_disk((const char *)a[F_FROMDRV], (uint32_t)*(LONG *)a[F_FROMUNIT], i, &g_newfs);
+                if (r != FSL_OK) break;
+                if (!dt || g_newfs.dos_type == dt) break;
+                if (g_newfs.seg_data) { rdb_seg_free(g_newfs.seg_data); g_newfs.seg_data = 0; }
+                r = FSL_ENOFS;
+            }
+        }
+        if (r != FSL_OK) {
+            if (g_newfs.seg_data) { rdb_seg_free(g_newfs.seg_data); g_newfs.seg_data = 0; }
+            parse_done(); return refuse(fsl_err_text(r), 0, 0);
+        }
+        if (!fs_take()) { rdb_seg_free(g_newfs.seg_data); g_newfs.seg_data = 0; parse_done(); return refuse(fsl_err_text(FSL_EFULL), 0, 0); }
+    }
+    rc = write_layout(drv, unit, a[F_FORCE] != 0, a[F_TEST] != 0);
+    if (rc == RC_WRITTEN) list_fs();
+    parse_done();
+    return rc;
+}
+
+/* ---- LOADDRIVER ---- */
+static const char T_LOADDRIVER[] = "FILE/A";
+
+static int cmd_loaddriver(const char *rest)
+{
+    LONG a[1] = { 0 };
+    char name[DRV_NAME_LEN];
+    int r;
+    if (!parse(T_LOADDRIVER, a, rest)) return RC_REFUSED;
+    r = driver_load_file((const char *)a[0], name, sizeof(name));
+    parse_done();
+    if (r != DRVL_OK) {
+        switch (r) {
+            case DRVL_ELOAD:      return refuse("could not load that file as a driver.", 0, 0);
+            case DRVL_ENOROMTAG:  return refuse("that file has no driver in it (no Resident tag).", 0, 0);
+            case DRVL_ENOTDEVICE: return refuse("that file is not a .device driver.", 0, 0);
+            default:              return refuse("the driver loaded but did not start.", 0, 0);
+        }
+    }
+    o_s("Loaded "); o_s(name); o_s(". HDPart LIST DRIVER="); o_s(name); o_s(" shows its disks.\n");
+    return RC_SAME;
+}
+
+/* ---- QUICKSETUP ---- */
+static const char T_QUICK[] = "WORK/S,GAMES/S,DEMOS/S,FORCE/S,TEST/S";
+
+static int cmd_quick(const char *rest)
+{
+    LONG a[5] = { 0, 0, 0, 0, 0 };
+    uint32_t mask = 0;
+    if (!parse(T_QUICK, a, rest)) return RC_REFUSED;
+    if (a[0]) mask |= QS_WORK;
+    if (a[1]) mask |= QS_GAMES;
+    if (a[2]) mask |= QS_DEMOS;
+    parse_done();
+    g_mute = 0;
+    return gui_quick_cli(mask, a[3] != 0, a[4] != 0);
+}
+
 /* ---- dispatch ---- */
 static void usage(void)
 {
     o_s("HDPart: an RDB partition tool. With no arguments it opens its window.\n"
-        "  HDPart LIST [DRIVER=<device>] [UNIT=<n>]   disks and their partitions\n"
-        "  HDPart SHOW <part>                         one partition's settings\n"
-        "  HDPart SET <part> [NAME=] [FS=] [BOOTABLE=YES|NO] [BOOTPRI=]\n"
-        "        [MAXTRANSFER=] [MASK=] [BUFFERS=] [BUFMEM=] [FORCE] [TEST] [QUIET] [REBOOT]\n"
-        "  HDPart BOOTPRI <part>=<pri> ... [TEST] [QUIET] [REBOOT]   e.g. DH0=2 DH1=0\n"
-        "Add ? after a command for its template. Return codes: 0 nothing changed,\n"
-        "5 written (with TEST: would be), 10 refused (nothing written), 20 a write failed.\n");
+        "  LIST [DRIVER=] [UNIT=]              disks and their partitions\n"
+        "  SHOW <part>                         one partition's settings\n"
+        "  SET <part> [NAME=] [FS=] [BOOTABLE=] [BOOTPRI=] [MAXTRANSFER=] [MASK=]\n"
+        "      [BUFFERS=] [BUFMEM=] [FORCE] [TEST] [QUIET] [REBOOT]\n"
+        "  BOOTPRI <part>=<pri> ... [TEST] [QUIET] [REBOOT]\n"
+        "  INIT DRIVER= UNIT=                  a new, empty partition table\n"
+        "  ADD DRIVER= UNIT= [NAME=] [SIZE=<MB>] [FS=] [settings as SET]\n"
+        "  DELETE <part>    RESIZE <part> SIZE=<MB> [START]\n"
+        "  SPLIT DRIVER= UNIT= COUNT=<n> [FS=]  the largest free space, equally\n"
+        "  FORMAT <part> [NAME=<volume>]\n"
+        "  FILESYSTEM LIST|ADD|COPY|REMOVE DRIVER= UNIT= [FILE=] [DOSTYPE=]\n"
+        "      [FROMDRIVER=] [FROMUNIT=]\n"
+        "  LOADDRIVER <file>   QUICKSETUP [WORK] [GAMES] [DEMOS]\n"
+        "Commands that rewrite the table, FORMAT and QUICKSETUP need FORCE to write;\n"
+        "TEST shows what would happen. Add ? after a command for its template.\n"
+        "Return codes: 0 nothing changed, 5 written (with TEST: would be),\n"
+        "10 refused (nothing written), 20 a write failed.\n");
 }
 
 static int word_is(const char *w, int n, const char *verb)
@@ -645,6 +1163,15 @@ int cli_main(const char *args)
     else if (word_is(w, n, "SHOW")) tmpl = T_SHOW;
     else if (word_is(w, n, "SET")) tmpl = T_SET;
     else if (word_is(w, n, "BOOTPRI")) tmpl = T_BOOTPRI;
+    else if (word_is(w, n, "INIT")) tmpl = T_INIT;
+    else if (word_is(w, n, "ADD")) tmpl = T_ADD;
+    else if (word_is(w, n, "DELETE")) tmpl = T_DELETE;
+    else if (word_is(w, n, "RESIZE")) tmpl = T_RESIZE;
+    else if (word_is(w, n, "SPLIT")) tmpl = T_SPLIT;
+    else if (word_is(w, n, "FORMAT")) tmpl = T_FORMAT;
+    else if (word_is(w, n, "FILESYSTEM")) tmpl = T_FS;
+    else if (word_is(w, n, "LOADDRIVER")) tmpl = T_LOADDRIVER;
+    else if (word_is(w, n, "QUICKSETUP")) tmpl = T_QUICK;
     else if (word_is(w, n, "?") || word_is(w, n, "HELP")) { usage(); return RC_SAME; }
     else { usage(); return RC_REFUSED; }
 
@@ -653,7 +1180,16 @@ int cli_main(const char *args)
     if (tmpl == T_LIST) rc = cmd_list(rest);
     else if (tmpl == T_SHOW) rc = cmd_show(rest);
     else if (tmpl == T_SET) rc = cmd_set(rest);
-    else rc = cmd_bootpri(rest);
+    else if (tmpl == T_BOOTPRI) rc = cmd_bootpri(rest);
+    else if (tmpl == T_INIT) rc = cmd_init(rest);
+    else if (tmpl == T_ADD) rc = cmd_add(rest);
+    else if (tmpl == T_DELETE) rc = cmd_delete(rest);
+    else if (tmpl == T_RESIZE) rc = cmd_resize(rest);
+    else if (tmpl == T_SPLIT) rc = cmd_split(rest);
+    else if (tmpl == T_FORMAT) rc = cmd_format(rest);
+    else if (tmpl == T_FS) rc = cmd_filesystem(rest);
+    else if (tmpl == T_LOADDRIVER) rc = cmd_loaddriver(rest);
+    else rc = cmd_quick(rest);
     rdb_model_free(&g_m);
     return rc;
 }

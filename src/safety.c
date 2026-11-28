@@ -158,9 +158,21 @@ DevLiveness safety_classify(const char *driver, uint32_t unit,
 
     boot_driver[0] = 0;
 
-    /* Resolve the boot device's handler port via SYS:. */
-    dp = GetDeviceProc((STRPTR)"SYS:", 0);
-    if (dp) { boot_port = dp->dvp_Port; FreeDeviceProc(dp); }
+    /* Resolve the boot device's handler port from the SYS assign itself. Not by the
+       name "SYS:": DOS matches a volume called Sys as readily as the assign, and then a
+       disk holding such a volume would pass for the boot disk, and the real one not. */
+    {
+        struct DosList *a = LockDosList(LDF_ASSIGNS | LDF_READ);
+        a = FindDosEntry(a, (STRPTR)"SYS", LDF_ASSIGNS);
+        if (a && a->dol_Type == DLT_DIRECTORY && a->dol_Lock &&
+            TypeOfMem((void *)BADDR(a->dol_Lock)) != 0)
+            boot_port = ((struct FileLock *)BADDR(a->dol_Lock))->fl_Task;
+        UnLockDosList(LDF_ASSIGNS | LDF_READ);
+    }
+    if (!boot_port) {             /* no plain SYS assign: as before */
+        dp = GetDeviceProc((STRPTR)"SYS:", 0);
+        if (dp) { boot_port = dp->dvp_Port; FreeDeviceProc(dp); }
+    }
 
     /* Walk the DOS device list: collect mounts + identify the boot device. */
     dl = LockDosList(LDF_DEVICES | LDF_READ);
