@@ -1737,7 +1737,7 @@ async function realReboot(s) {
 
 // Press Save and answer its confirmations, stopping where it writes. Returns the unit it writes to.
 async function saveToWrite(s) {
-  const e = s.e, bp = e.addr('qs_write_verified');
+  const e = s.e, bp = e.addr('ops_write_verified');
   await e.tool('winuae_breakpoint_set', { address: bp });
   await s.clickMain(GID.SAVE);
   for (let i = 0; i < 200; i++) {
@@ -1852,7 +1852,7 @@ const RUN_RUNS = {
       await s.step('run: a card on unit 1, every write goes there', async () => {
         const w = await lastCheck(s, [], () => e.failNextCall('dev_geometry', () => s.clickMain(GID.QUICK)));
         eq(await e.u32(e.addr('g_qs_card') + QS_CARD_UNIT), 1, 'the card found');
-        const wr = await stopAtCall(e, 'qs_write_verified', 1, () => e.failNextCall('dev_geometry', () => e.click(w, QS.ERASE)));
+        const wr = await stopAtCall(e, 'ops_write_verified', 1, () => e.failNextCall('dev_geometry', () => e.click(w, QS.ERASE)));
         eq(await e.u32(wr.sp + 8), 1, 'unit the table goes to');
         const fm = await stopAtCall(e, 'format_partition', 1, () => e.go());
         eq(await e.u32(fm.sp + 8), 1, 'unit the format goes to');
@@ -2051,7 +2051,7 @@ const RUN_RUNS = {
     const e = s.e;
     await s.step('run: a read-back that fails names the step', async () => {
       const w = await lastCheck(s);
-      await stopAtCall(e, 'qs_write_verified', 1, () => e.click(w, QS.ERASE));
+      await stopAtCall(e, 'ops_write_verified', 1, () => e.click(w, QS.ERASE));
       await e.failNextCall('rdb_parse', () => e.go(), RDB_ERR_IO);
       await e.waitFor('the failure box', () => exactWin(s, 'Quick setup'), 60000);
       eq(await e.g32('g_qs_failed'), 2, 'failed step');
