@@ -99,8 +99,8 @@ HDPart QUICKSETUP [WORK] [GAMES] [DEMOS]
 - **The formatted type.** `SHOW` prints what the volume itself was formatted as, read
   from its first block. `LIST` and the window's details panel flag a partition whose
   volume type differs from its table entry, for example a table that says `DOS\1`
-  for a volume still formatted `DOS\3`. Kickstart 1.3 can only use a partition when
-  both say `DOS\1`.
+  for a volume still formatted `DOS\3`. Kickstart 1.3 knows only OFS and FFS
+  (`DOS\0`, `DOS\1`), so a partition it is to use must say so in both places.
 - **Values** are the ones the window offers. `FS=` takes `FFS`, `OFS`, `FFS-INTL`,
   `FFS-DC`, `DOS3`, `PFS3` or a number like `0x444F5303`. `MAXTRANSFER=`, `MASK=`,
   `BUFFERS=` and `BUFMEM=` take a number or the Edit dialog's preset names
