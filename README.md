@@ -78,6 +78,7 @@ HDPart SHOW <partition>
 HDPart SET <partition> [NAME=] [FS=] [BOOTABLE=YES|NO] [BOOTPRI=] [MAXTRANSFER=]
            [MASK=] [BUFFERS=] [BUFMEM=] [FORCE] [TEST] [QUIET] [REBOOT]
 HDPart BOOTPRI <partition>=<pri> ... [TEST] [QUIET] [REBOOT]
+HDPart BOOTPRI <partition>@<kickstart> ... [TEST] [QUIET] [REBOOT]
 
 HDPart INIT DRIVER=<device> UNIT=<n>
 HDPart ADD DRIVER=<device> UNIT=<n> [NAME=] [SIZE=<MB>] [FS=] [the settings SET takes]
@@ -148,6 +149,26 @@ ENDIF
 
 On the next boot the priorities are already set, so nothing is written and it
 doesn't reboot again.
+
+With three or more installs, give each partition the Kickstart it's for instead, as
+a release (`1.3`, `3.1`, `3.2`) or an exec version (`34`, `40`, `47`). HDPart gives
+the partition for the running Kickstart priority 2 and the rest 0: the one for the
+highest Kickstart at or below the running one. Every install's startup-sequence can
+carry the same line:
+
+```
+HDPart BOOTPRI DH0@3.0 DH1@3.1 DH2@3.2 QUIET REBOOT
+```
+
+HDPart needs Kickstart 2.04 or later. With a 1.3 ROM it exits at once (return code
+20) and changes nothing, so put `FailAt 21` before it in a startup-sequence that 1.3
+also runs. To include a 1.3 install, keep its partition the one that boots by default,
+and let the newer ROMs switch away from it and back:
+
+- the 1.3 install's startup-sequence: `HDPart BOOTPRI DH0@1.3 DH1@3.1 QUIET REBOOT`.
+  On a 1.3 ROM it does nothing. On a 3.1 ROM it switches to DH1 and reboots.
+- the 3.1 install's startup-sequence: `HDPart BOOTPRI DH0=2 DH1=0 QUIET`, which puts
+  1.3 back as the default for the next start, without a reboot.
 
 A new card on a second controller, in one go:
 
