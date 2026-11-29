@@ -55,6 +55,24 @@ int main(void)
     presets_fs_label(b, 0x50465303u); CHECK(strcmp(b, "PFS\\3") == 0);
     presets_dostype_label(b, 0x01020304u); CHECK(strcmp(b, "0x01020304") == 0);
 
+    /* the type a volume was formatted with */
+    { uint8_t blk[512];
+      memset(blk, 0, 512);
+      CHECK(presets_volume_type(blk) == PRESETS_VOL_EMPTY);
+      memset(blk, 0xFF, 512);
+      CHECK(presets_volume_type(blk) == PRESETS_VOL_EMPTY);
+      memset(blk, 0, 512); blk[0] = 'D'; blk[1] = 'O'; blk[2] = 'S'; blk[3] = 3;
+      CHECK(presets_volume_type(blk) == 0x444F5303u);
+      blk[0] = 0x12;
+      CHECK(presets_volume_type(blk) == PRESETS_VOL_UNKNOWN);
+      CHECK(presets_type_mismatch(0x444F5301u, 0x444F5303u));        /* Pillock's case: table FFS, volume Intl */
+      CHECK(!presets_type_mismatch(0x444F5303u, 0x444F5303u));
+      CHECK(presets_type_mismatch(0x444F5303u, 0x50465301u));        /* table FFS, volume PFS */
+      CHECK(!presets_type_mismatch(0x50465303u, 0x50465301u));       /* PFS3 writes PFS\1: same family */
+      CHECK(!presets_type_mismatch(0x444F5301u, PRESETS_VOL_EMPTY));
+      CHECK(!presets_type_mismatch(0x444F5301u, PRESETS_VOL_UNKNOWN));
+    }
+
     if (g_fail) { printf("%d CHECK(s) FAILED\n", g_fail); return 1; }
     printf("PRESETS TESTS PASSED\n");
     return 0;

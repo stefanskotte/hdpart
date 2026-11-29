@@ -74,6 +74,7 @@ static int      g_drv_idx;          /* Driver cycle index currently shown: resto
 static int      g_unitmap[DISC_MAX + 1]; /* Units list row -> g_disks index (-1 = none) */
 static int      g_nunits;           /* number of rows in the Units list */
 static int      g_no_rdb;           /* current disk had no RDB when read */
+static int      g_vt_valid;         /* gui_volume_type's kept answer is current */
 static char     g_target_driver[40];/* driver the Scan button will probe ("" = none) */
 static WORD     g_topb, g_leftb;     /* window border offsets (title bar / left edge);
                                         gadget coords are relative to the window's
@@ -925,6 +926,7 @@ static int gui_save(void)
 
     if (ok) {
         g_dirty = 0;
+        g_vt_valid = 0;
         if (g_cur_unitidx >= 0) {   /* the saved layout, so the Units mini-map is right after switching away */
             DiscDisk *d = &g_disks[g_unitmap[g_cur_unitidx]];
             gui_layout_from_model(&d->layout, &g_model);
@@ -1729,6 +1731,7 @@ static void gui_format(int index)
             return;                       /* user cancelled the format */
         switch (format_partition(g_cur_driver, g_cur_unit, &g_model, index, volname)) {
         case FMT_OK:
+            g_vt_valid = 0;
             p = 0;
             s_cat(msg, &p, "Formatted ");
             s_cat(msg, &p, pt->name);
@@ -3993,6 +3996,7 @@ static void gui_select_unit(int uidx)
 
     g_have_model = 0; g_dirty = 0; g_sel_part = -1; g_geo.has_media = 0; g_no_rdb = 0;
     g_plist.top = 0;
+    g_vt_valid = 0;
     g_cur_driver[0] = 0;
 
     if (uidx < 0 || uidx >= g_nunits || g_unitmap[uidx] < 0) {
@@ -4928,6 +4932,31 @@ static void gui_draw_units(void)
     }
 }
 
+/* What the selected partition's volume was formatted as, for the details panel. Read only
+   while the table on screen is the one on the disk, and kept for the partition last asked
+   about so a redraw doesn't read the disk. */
+static char     g_vt_drv[40];
+static uint32_t g_vt_unit, g_vt_low, g_vt_type;
+static uint32_t gui_volume_type(const RdbPartition *pt)
+{
+    static uint8_t blk[512];
+    DeviceHandle *h;
+    int k;
+    if (g_dirty || g_no_rdb) return PRESETS_VOL_UNKNOWN;
+    if (g_vt_valid && g_vt_unit == g_cur_unit && g_vt_low == pt->low_cyl && streq(g_vt_drv, g_cur_driver))
+        return g_vt_type;
+    g_vt_type = PRESETS_VOL_UNKNOWN;
+    h = dev_open(g_cur_driver, g_cur_unit);
+    if (h) {
+        if (dev_read_block(h, pt->low_cyl * g_model.cyl_blocks, blk) == 0) g_vt_type = presets_volume_type(blk);
+        dev_close(h);
+    }
+    for (k = 0; k < 39 && g_cur_driver[k]; k++) g_vt_drv[k] = g_cur_driver[k];
+    g_vt_drv[k] = 0;
+    g_vt_unit = g_cur_unit; g_vt_low = pt->low_cyl; g_vt_valid = 1;
+    return g_vt_type;
+}
+
 static void gui_detail_row(int y, const char *label, const char *value)
 {
     gui_text(RIGHT_X + 6 + g_leftb, y, label, g_pen_text);
@@ -4966,6 +4995,13 @@ static void gui_draw_details(void)
                 s_cat(buf, &p, " (embedded)");
                 break;
             }
+        {   uint32_t v = gui_volume_type(pt);
+            if (presets_type_mismatch(pt->dos_type, v)) {   /* the volume says otherwise */
+                char tb[12];
+                presets_dostype_label(tb, v);
+                s_cat(buf, &p, "  ! formatted ");
+                s_cat(buf, &p, tb);
+            } }
         buf[p] = 0;
         gui_detail_row(y + 17, "Filesystem", buf);
 

@@ -285,8 +285,33 @@ static void parse_done(void)
 }
 
 /* ---- LIST ---- */
+/* What partition p of g_m (on drv/unit) was formatted as: presets_volume_type of its
+   first block, or PRESETS_VOL_UNKNOWN when it can't be read. */
+static uint32_t volume_type(const char *drv, uint32_t unit, const RdbPartition *p)
+{
+    static uint8_t blk[512];
+    DeviceHandle *h = dev_open(drv, unit);
+    int r;
+    if (!h) return PRESETS_VOL_UNKNOWN;
+    r = dev_read_block(h, p->low_cyl * g_m.cyl_blocks, blk);
+    dev_close(h);
+    return r ? PRESETS_VOL_UNKNOWN : presets_volume_type(blk);
+}
+
+/* "DOS\3 (FFS Intl)", or the bare label for another family. */
+static void o_voltype(uint32_t v)
+{
+    char a[16], b[16];
+    if (v == PRESETS_VOL_EMPTY) { o_s("not formatted"); return; }
+    if (v == PRESETS_VOL_UNKNOWN) { o_s("unknown"); return; }
+    presets_dostype_label(a, v);
+    o_s(a);
+    if (presets_is_rom_fs(v)) { presets_fs_label(b, v); o_s(" ("); o_s(b); o_s(")"); }
+}
+
 static const char T_LIST[] = "DRIVER/K,UNIT/K/N";
 
+static int g_list_check;    /* list_table also reads each volume's own type */
 static void list_table(void)
 {
     int i;
@@ -301,6 +326,14 @@ static void list_table(void)
         o_s(p->bootable ? "  yes " : "  no  ");
         o_iright(p->boot_pri, 5);
         o_s("\n");
+        if (g_list_check) {
+            uint32_t v = volume_type(g_m_drv, g_m_unit, p);
+            if (presets_type_mismatch(p->dos_type, v)) {
+                char t[12];
+                presets_dostype_label(t, p->dos_type);
+                o_s("    ! formatted as "); o_voltype(v); o_s(", but the table says "); o_s(t); o_s("\n");
+            }
+        }
     }
     if (!g_m.num_parts) o_s("  (no partitions)\n");
 }
@@ -332,7 +365,7 @@ static int cmd_list(const char *rest)
         o_s("\n");
         if (d->status == DST_RDB || d->status == DST_MOUNTED) {
             int r = read_table(d->driver, d->unit);
-            if (r == RDB_OK) list_table();
+            if (r == RDB_OK) { g_list_check = 1; list_table(); g_list_check = 0; }
             else if (r != RDB_ERR_NO_RDB && d->status == DST_RDB) o_s("  (the partition table can't be read)\n");
         }
     }
@@ -371,6 +404,12 @@ static int cmd_show(const char *rest)
     if (!presets_is_rom_fs(t.part.dos_type))
         o_s(fsres_find_embedded(&g_m, t.part.dos_type) ? " (embedded)" : " (not on this disk)");
     o_s("\n");
+    {
+        uint32_t v = volume_type(t.driver, t.unit, &t.part);
+        o_s("Formatted    "); o_voltype(v); o_s("\n");
+        if (presets_type_mismatch(t.part.dos_type, v))
+            o_s("             ! that isn't what the table says. FORMAT it, or SET FS= to match.\n");
+    }
     o_s("Cylinders    "); o_u(t.part.low_cyl); o_s(" to "); o_u(t.part.high_cyl); o_s("\n");
     o_s("Size         "); o_u(rdb_cyls_to_mb(t.part.high_cyl - t.part.low_cyl + 1u, g_m.cyl_blocks, g_m.block_bytes)); o_s(" MB\n");
     o_s("Bootable     "); o_s(t.part.bootable ? "yes" : "no"); o_s("\n");

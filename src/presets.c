@@ -197,3 +197,19 @@ void presets_fs_label(char *out, uint32_t t)
         presets_dostype_label(out, t);
     }
 }
+
+uint32_t presets_volume_type(const uint8_t *b)
+{
+    int i, same = 1;
+    for (i = 1; i < 512 && same; i++) same = b[i] == b[0];
+    if (same) return PRESETS_VOL_EMPTY;
+    for (i = 0; i < 3; i++) if (b[i] < 0x21 || b[i] > 0x7E) return PRESETS_VOL_UNKNOWN;
+    return ((uint32_t)b[0] << 24) | ((uint32_t)b[1] << 16) | ((uint32_t)b[2] << 8) | b[3];
+}
+
+int presets_type_mismatch(uint32_t table, uint32_t volume)
+{
+    if (volume == PRESETS_VOL_EMPTY || volume == PRESETS_VOL_UNKNOWN) return 0;
+    if ((table & 0xFFFFFF00u) != (volume & 0xFFFFFF00u)) return 1;
+    return presets_is_rom_fs(table) && table != volume;
+}

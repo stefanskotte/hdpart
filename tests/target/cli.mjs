@@ -48,7 +48,7 @@ function makeCard(card, bytes, parts) {
     rmSync(tmp, { force: true });
     const cmds = ['+', 'makedir', 's'];
     for (const [to, from] of Object.entries(p.files || {})) cmds.push('+', 'write', from, to);
-    execFileSync('xdftool', [tmp, 'create', `chs=${t.high - t.low + 1},1,${r.cylBlocks}`, '+', 'format', p.vol, 'ffs+intl', ...cmds], { stdio: 'pipe' });
+    execFileSync('xdftool', [tmp, 'create', `chs=${t.high - t.low + 1},1,${r.cylBlocks}`, '+', 'format', p.vol, p.fmt || 'ffs+intl', ...cmds], { stdio: 'pipe' });
     const d = readFileSync(tmp);
     writeSync(fd, d, 0, d.length, t.low * r.cylBlocks * 512);
     rmSync(tmp, { force: true });
@@ -146,6 +146,8 @@ async function commands(key, ks) {
     startup: ['FailAt 21\n',
       run('list', 'LIST'),
       run('show', 'SHOW dh1:'),
+      run('show0', 'SHOW DH0'),
+      run('show2', 'SHOW DH2'),
       run('set1', 'SET DH1 BOOTPRI=3 BUFFERS=50 MAXTRANSFER=SCSI MASK=0x7FFFFFFC'),
       run('set2', 'SET DH1 BOOTPRI=3 BUFFERS=50 MAXTRANSFER=SCSI MASK=0x7FFFFFFC'),
       run('notfound', 'SET DH9 BOOTPRI=1'),
@@ -168,7 +170,8 @@ async function commands(key, ks) {
       run('bogus', 'FROB'),
       run('list2', 'LIST'),
       'Echo >LOG:done done\n'].join(''),
-    cardParts: () => [{ dev: 'DH0' }, { dev: 'DH1' }, { dev: 'DH2' }],
+    // DH1 formatted as its table says; DH2 formatted as plain FFS while its table says FFS Intl
+    cardParts: () => [{ dev: 'DH0' }, { dev: 'DH1', vol: 'One' }, { dev: 'DH2', vol: 'Two', fmt: 'ffs' }],
   });
   try {
     await s.step('Boot and run the script', async () => { await s.e.start(); await s.waitDone(); });
@@ -177,7 +180,7 @@ async function commands(key, ks) {
 
   const rc = s.rc();
   await s.step('Return codes', () => {
-    const want = { list: 0, show: 0, set1: 5, set2: 0, notfound: 10, dupname: 10, nohandler: 10, mountedfs: 10, badpri: 10,
+    const want = { list: 0, show: 0, show0: 0, show2: 0, set1: 5, set2: 0, notfound: 10, dupname: 10, nohandler: 10, mountedfs: 10, badpri: 10,
       nothing: 10, rename: 5, bp1: 5, bp2: 0, bpbad: 10, bptest: 5, bpat: 5, bpatnone: 10, bpatmix: 10, quiet: 0, quietbad: 10, template: 0, bogus: 10, list2: 0 };
     for (const [k, v] of Object.entries(want)) eq(rc[k], v, `${k} return code`);
   });
@@ -187,6 +190,13 @@ async function commands(key, ks) {
     const sh = s.log('show.txt');
     has(sh, 'Name         DH1', 'SHOW'); has(sh, 'Boot pri     0', 'SHOW'); has(sh, 'Filesystem   FFS Intl (DOS\\3)', 'SHOW');
     has(sh, 'Mounted      DH1:', 'SHOW');
+    has(sh, 'Formatted    DOS\\3 (FFS Intl)', 'SHOW formatted type');
+    ok(!sh.includes('isn\'t what the table says'), 'SHOW: no mismatch on DH1');
+    has(s.log('show0.txt'), 'Formatted    not formatted', 'SHOW on an unformatted partition');
+    has(s.log('show2.txt'), 'Formatted    DOS\\1 (FFS)', 'SHOW on DH2');
+    has(s.log('show2.txt'), "isn't what the table says", 'SHOW flags the mismatch');
+    has(l, '! formatted as DOS\\1 (FFS), but the table says DOS\\3', 'LIST flags the mismatch');
+    eq((l.match(/! formatted as/g) || []).length, 1, 'LIST flags only DH2');
     has(s.log('list2.txt'), 'Work', 'LIST after the rename');
   });
   await s.step('What each command said', () => {

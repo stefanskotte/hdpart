@@ -48,4 +48,15 @@ void presets_fs_label(char *out, uint32_t t);
 /* 1 for the ROM filesystem's DosTypes, DOS\0 to DOS\7. */
 int presets_is_rom_fs(uint32_t t);
 
+/* What a partition's first block says it was formatted as. PRESETS_VOL_EMPTY when
+   it is all one byte (zeros, or an erased card), the long itself when its first three
+   bytes are printable ("DOS\3", "PFS\1", "SFS\0"), else PRESETS_VOL_UNKNOWN. */
+#define PRESETS_VOL_EMPTY   0u
+#define PRESETS_VOL_UNKNOWN 1u
+uint32_t presets_volume_type(const uint8_t *blk512);
+/* 1 when a volume's type disagrees with the table's DosType: another filesystem
+   family, or for the ROM filesystem another DOS\x (FFS vs Intl vs DirCache). 0 for
+   an empty or unknown volume, which says nothing either way. */
+int presets_type_mismatch(uint32_t table, uint32_t volume);
+
 #endif /* HDPART_PRESETS_H */
