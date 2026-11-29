@@ -877,7 +877,7 @@ function makeAmigaCard(card, bytes, parts) {
 
 // One boot with one card. body(s, card) runs the checks. The card's hash after the emulator stops must equal the
 // one taken with it running, unless the test wrote to it. Returns one line of the summary.
-async function cardRun(spec, name, { bytes = 256 * MiB, make, keep = {}, cpuMax = false } = {}, body) {
+async function cardRun(spec, name, { bytes = Number(process.env.QUICK_CARD_BYTES) || 256 * MiB, make, keep = {}, cpuMax = false } = {}, body) {
   const card = `${ROOT}/out/target-quick/${spec.key}/card-${name}.hdf`;
   rmSync(card, { force: true });
   if (make) make(card);
@@ -1067,7 +1067,8 @@ const CARD_RUNS = {
       await openWizard(s);
       const { w, said } = await cardScreen(s);
       eq(said.holds, 'Empty', 'Now holds');
-      ok(/^25[56] MB$/.test(said.size), `size: ${said.size}`);
+      const mb = Math.floor(s.cardBytes / MiB);
+      ok(mb < 1024 ? new RegExp(`^(${mb - 1}|${mb}) MB$`).test(said.size) : / GB$/.test(said.size), `size: ${said.size}`);
       await qsShot(s, 'blank');
       await s.e.clickClose(w, QS.CANCEL);
       await closed(s);
@@ -1147,7 +1148,8 @@ const CARD_RUNS = {
       ok(/^DH1:\s+Work\s+\d+ MB$/.test(rows[1]), rows[1]);
       ok(/^DH2:\s+Games\s+\d+ MB$/.test(rows[2]), rows[2]);
       const total = rows.reduce((a, r) => a + sizeOf(r), 0);
-      ok(total <= 256 && total >= 250, `sizes add to ${total} MB on a 256 MB card`);
+      const mb = Math.floor(s.cardBytes / MiB);
+      ok(total <= mb && total >= mb * 0.97, `sizes add to ${total} MB on a ${mb} MB card`);
       eq(warn, `Erases ${(await e.gstr('g_qs_found')).slice(0, 31)}. This cannot be undone.`, 'warning');
       await qsShot(s, 'confirm');
       eq(hashFile(card), was, 'hash of the card on the last check');
