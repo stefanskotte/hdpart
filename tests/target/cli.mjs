@@ -159,6 +159,9 @@ async function commands(key, ks) {
       run('bp2', 'BOOTPRI DH0=2 Work=-1'),
       run('bpbad', 'BOOTPRI DH0'),
       run('bptest', 'BOOTPRI DH0=5 TEST'),
+      run('bpat', 'BOOTPRI DH0@1.3 Work@99 TEST'),
+      run('bpatnone', 'BOOTPRI DH0@99 Work@98 TEST'),
+      run('bpatmix', 'BOOTPRI DH0@40 Work=1'),
       run('quiet', 'SET DH1 BOOTPRI=3 QUIET'),
       run('quietbad', 'SET DH9 BOOTPRI=1 QUIET'),
       run('template', 'SET ?'),
@@ -175,7 +178,7 @@ async function commands(key, ks) {
   const rc = s.rc();
   await s.step('Return codes', () => {
     const want = { list: 0, show: 0, set1: 5, set2: 0, notfound: 10, dupname: 10, nohandler: 10, mountedfs: 10, badpri: 10,
-      nothing: 10, rename: 5, bp1: 5, bp2: 0, bpbad: 10, bptest: 5, quiet: 0, quietbad: 10, template: 0, bogus: 10, list2: 0 };
+      nothing: 10, rename: 5, bp1: 5, bp2: 0, bpbad: 10, bptest: 5, bpat: 5, bpatnone: 10, bpatmix: 10, quiet: 0, quietbad: 10, template: 0, bogus: 10, list2: 0 };
     for (const [k, v] of Object.entries(want)) eq(rc[k], v, `${k} return code`);
   });
   await s.step('LIST and SHOW', () => {
@@ -199,6 +202,10 @@ async function commands(key, ks) {
     has(s.log('bp2.txt'), 'boot priority already 2', 'BOOTPRI again');
     has(s.log('bptest.txt'), 'would change boot priority 2 -> 5', 'TEST');
     has(s.log('bptest.txt'), 'TEST: nothing was written', 'TEST');
+    has(s.log('bpat.txt'), 'is running: DH0 should boot', 'NAME@KICKSTART');
+    has(s.log('bpat.txt'), 'would change boot priority -1 -> 0', 'NAME@KICKSTART lowers the others');
+    has(s.log('bpatnone.txt'), 'every partition named is for a newer one', 'NAME@KICKSTART with none older');
+    has(s.log('bpatmix.txt'), 'not both', 'mixed forms');
     eq(s.log('quiet.txt'), '', 'QUIET with nothing wrong');
     has(s.log('quietbad.txt'), 'no partition named DH9', 'QUIET still reports errors');
     has(s.log('template.txt'), 'PART/A', 'template');

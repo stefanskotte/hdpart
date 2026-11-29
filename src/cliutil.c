@@ -90,3 +90,45 @@ int cli_pick(const char *want, const char *driver, int32_t unit,
     }
     return found ? CLI_FOUND : CLI_NOT_FOUND;
 }
+
+int cli_parse_ksver(const char *s, int32_t *out)
+{
+    static const struct { const char *rel; int32_t ver; } k[] = {
+        { "1.2", 33 }, { "1.3", 34 }, { "2.0", 36 }, { "2.04", 37 }, { "2.05", 37 }, { "2.1", 38 },
+        { "3.0", 39 }, { "3.1", 40 }, { "3.1.4", 46 }, { "3.2", 47 }, { 0, 0 }
+    };
+    int i, dot = 0;
+    for (i = 0; s[i]; i++) if (s[i] == '.') dot = 1;
+    if (!dot) return cli_parse_int(s, out) && *out > 0 && *out < 256;
+    for (i = 0; k[i].rel; i++) {
+        const char *a = k[i].rel, *b = s;
+        while (*a && *a == *b) { a++; b++; }
+        if (!*a && !*b) { *out = k[i].ver; return 1; }
+    }
+    return 0;
+}
+
+int cli_parse_at(const char *s, char *name, int namesz, int32_t *ver)
+{
+    int at = -1, i, n;
+    for (i = 0; s[i]; i++) if (s[i] == '@') at = i;
+    if (at <= 0) return 0;
+    n = at;
+    if (s[n - 1] == ':') n--;
+    if (n <= 0 || n >= namesz) return 0;
+    for (i = 0; i < n; i++) name[i] = s[i];
+    name[n] = 0;
+    return cli_parse_ksver(s + at + 1, ver);
+}
+
+int cli_pick_version(const int32_t vers[], int n, int32_t running)
+{
+    int i, best = -1, tie = 0;
+    for (i = 0; i < n; i++) {
+        if (vers[i] > running) continue;
+        if (best < 0 || vers[i] > vers[best]) { best = i; tie = 0; }
+        else if (vers[i] == vers[best]) tie = 1;
+    }
+    if (best >= 0 && tie) return -2;
+    return best;
+}

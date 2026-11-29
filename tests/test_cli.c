@@ -67,6 +67,30 @@ int main(void)
     m[2] = mnt("scsi.device", 1, 91, 99, "DH9");
     CHECK(cli_pick("DH9", 0, -1, m, 3, c, 4, &pick, &mi) == CLI_MOUNT_NOT_IN_TABLE && mi == 2);
 
+    /* partition@Kickstart */
+    { int32_t vs[4];
+      CHECK(cli_parse_ksver("1.3", &v) && v == 34);
+      CHECK(cli_parse_ksver("3.1", &v) && v == 40);
+      CHECK(cli_parse_ksver("3.1.4", &v) && v == 46);
+      CHECK(cli_parse_ksver("3.2", &v) && v == 47);
+      CHECK(cli_parse_ksver("40", &v) && v == 40);
+      CHECK(!cli_parse_ksver("3.9", &v) && !cli_parse_ksver("0", &v) && !cli_parse_ksver("x", &v));
+      CHECK(cli_parse_at("DH0@3.1", n, 32, &v) && !strcmp(n, "DH0") && v == 40);
+      CHECK(cli_parse_at("dh2:@47", n, 32, &v) && !strcmp(n, "dh2") && v == 47);
+      CHECK(!cli_parse_at("DH0=2", n, 32, &v) && !cli_parse_at("@40", n, 32, &v) && !cli_parse_at("DH0@", n, 32, &v));
+      vs[0] = 34; vs[1] = 40; vs[2] = 47;
+      CHECK(cli_pick_version(vs, 3, 40) == 1);       /* 3.1 ROM: the 3.1 install */
+      CHECK(cli_pick_version(vs, 3, 39) == 0);       /* 3.0 ROM: nothing for 39, so the 1.3 one */
+      CHECK(cli_pick_version(vs, 3, 46) == 1);       /* 3.1.4: still the 3.1 install */
+      CHECK(cli_pick_version(vs, 3, 47) == 2);
+      CHECK(cli_pick_version(vs, 3, 51) == 2);       /* newer than all: the newest */
+      vs[0] = 40; vs[1] = 47;
+      CHECK(cli_pick_version(vs, 2, 37) == -1);      /* 2.04: every one is newer */
+      vs[0] = 40; vs[1] = 40; vs[2] = 34;
+      CHECK(cli_pick_version(vs, 3, 40) == -2);      /* two for 3.1 */
+      CHECK(cli_pick_version(vs, 3, 37) == 2);       /* a tie that doesn't win doesn't matter */
+    }
+
     if (g_fail) { printf("%d CHECK(s) FAILED\n", g_fail); return 1; }
     printf("CLI TESTS PASSED\n");
     return 0;

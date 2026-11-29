@@ -6,6 +6,7 @@
  * being changed is written (rdb_patch_part), so fields HDPart does not model
  * survive, and nothing is written when nothing differs. */
 #include <exec/types.h>
+#include <exec/execbase.h>
 #include <dos/dos.h>
 #include <dos/rdargs.h>
 #include <dos/dosextens.h>
@@ -540,8 +541,9 @@ static int cmd_bootpri(const char *rest)
 {
     LONG a[6] = { 0, 0, 0, 0, 0, 0 };
     char **pairs;
-    int32_t pri[BP_MAX];
+    int32_t pri[BP_MAX], ver[BP_MAX];
     int changed[BP_MAX];
+    int at_mode = -1;                /* -1 not known yet, 0 NAME=PRI, 1 NAME@KICKSTART */
     int n = 0, i, k, r, rc = 0, wrote = 0;
     const char *drv;
     int32_t unit;
@@ -559,7 +561,17 @@ static int cmd_bootpri(const char *rest)
         int j, has_eq = 0;
         if (n >= BP_MAX) { parse_done(); return refuse("at most 16 partitions at a time.", 0, 0); }
         for (j = 0; pairs[i][j]; j++) if (pairs[i][j] == '=') has_eq = 1;
-        if (has_eq) {
+        for (j = 0; pairs[i][j]; j++) if (pairs[i][j] == '@') has_eq = 2;
+        if (at_mode >= 0 && at_mode != (has_eq == 2)) {
+            parse_done(); return refuse("use either NAME=PRIORITY or NAME@KICKSTART, not both.", 0, 0);
+        }
+        at_mode = has_eq == 2;
+        if (has_eq == 2) {
+            if (!cli_parse_at(pairs[i], nm, sizeof(nm), &ver[n])) {
+                parse_done(); return refuse("expected NAME@KICKSTART, like DH1@3.1 or DH1@40, not ", pairs[i], ".");
+            }
+            pri[n] = 0;
+        } else if (has_eq) {
             if (!cli_parse_pair(pairs[i], nm, sizeof(nm), &pri[n])) { parse_done(); return refuse("expected NAME=PRIORITY, like DH0=2, not ", pairs[i], "."); }
         } else {
             for (j = 0; pairs[i][j] && j < RDB_NAME_LEN - 1; j++) nm[j] = pairs[i][j];
@@ -568,7 +580,7 @@ static int cmd_bootpri(const char *rest)
             if (!pairs[i + 1] || !cli_parse_int(pairs[i + 1], &pri[n])) { parse_done(); return refuse("expected NAME=PRIORITY, like DH0=2, after ", pairs[i], "."); }
             i++;
         }
-        if (pri[n] < -128 || pri[n] > 127) { parse_done(); return refuse("a boot priority is from -128 to 127, for ", nm, "."); }
+        if (!at_mode && (pri[n] < -128 || pri[n] > 127)) { parse_done(); return refuse("a boot priority is from -128 to 127, for ", nm, "."); }
         rc = resolve(nm, drv, unit, &g_bt[n]);
         if (rc) { parse_done(); o_s("Nothing was changed.\n"); return rc; }
         for (k = 0; k < n; k++)
@@ -576,6 +588,20 @@ static int cmd_bootpri(const char *rest)
                 parse_done(); return refuse(g_bt[n].part.name, " is named twice.", 0);
             }
         n++;
+    }
+    /* NAME@KICKSTART: the partition for the running Kickstart gets 2, the rest 0 */
+    if (at_mode == 1) {
+        int32_t running = (int32_t)SysBase->LibNode.lib_Version;
+        int win = cli_pick_version(ver, n, running);
+        if (win == -1) {
+            g_mute = 0;
+            o_s("HDPart: Kickstart "); o_u((uint32_t)running);
+            o_s(" is running, and every partition named is for a newer one. Nothing was changed.\n");
+            parse_done(); return RC_REFUSED;
+        }
+        if (win == -2) { parse_done(); return refuse("two partitions are for the same Kickstart.", 0, 0); }
+        for (i = 0; i < n; i++) pri[i] = i == win ? 2 : 0;
+        o_s("Kickstart "); o_u((uint32_t)running); o_s(" is running: "); o_s(g_bt[win].part.name); o_s(" should boot.\n");
     }
     for (i = 0; i < n; i++) {
         RdbPartPatch pp;
@@ -1118,7 +1144,7 @@ static void usage(void)
         "  SHOW <part>                         one partition's settings\n"
         "  SET <part> [NAME=] [FS=] [BOOTABLE=] [BOOTPRI=] [MAXTRANSFER=] [MASK=]\n"
         "      [BUFFERS=] [BUFMEM=] [FORCE] [TEST] [QUIET] [REBOOT]\n"
-        "  BOOTPRI <part>=<pri> ... [TEST] [QUIET] [REBOOT]\n"
+        "  BOOTPRI <part>=<pri> ... | <part>@<kickstart> ... [TEST] [QUIET] [REBOOT]\n"
         "  INIT DRIVER= UNIT=                  a new, empty partition table\n"
         "  ADD DRIVER= UNIT= [NAME=] [SIZE=<MB>] [FS=] [settings as SET]\n"
         "  DELETE <part>    RESIZE <part> SIZE=<MB> [START]\n"

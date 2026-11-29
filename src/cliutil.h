@@ -17,6 +17,15 @@ int cli_parse_int(const char *s, int32_t *out);
    1 if parsed. */
 int cli_parse_pair(const char *s, char *name, int namesz, int32_t *out);
 
+/* A Kickstart version: an exec version number ("40") or a release ("1.3", "3.1",
+   "3.1.4", "3.2"). 1 if parsed, with the exec version in *out. */
+int cli_parse_ksver(const char *s, int32_t *out);
+/* "DH0@3.1" or "DH0:@40": the name (no colon) and the Kickstart version. */
+int cli_parse_at(const char *s, char *name, int namesz, int32_t *ver);
+/* Which of n versions is for the running Kickstart: the highest at or below it.
+   Returns its index, -1 if every one is newer, -2 if two share the winning one. */
+int cli_pick_version(const int32_t vers[], int n, int32_t running);
+
 /* One partition read from a disk's table. */
 typedef struct {
     char     driver[40];
