@@ -96,6 +96,11 @@ HDPart QUICKSETUP [WORK] [GAMES] [DEMOS]
   mounted device of that name and finds its partition by cylinders, so it works even
   if AmigaDOS renamed the device. Otherwise it looks through every disk's partition
   table. If two disks have a partition of that name, add `DRIVER=` and `UNIT=`.
+- **The formatted type.** `SHOW` prints what the volume itself was formatted as, read
+  from its first block. `LIST` and the window's details panel flag a partition whose
+  volume type differs from its table entry, for example a table that says `DOS\1`
+  for a volume still formatted `DOS\3`. Kickstart 1.3 can only use a partition when
+  both say `DOS\1`.
 - **Values** are the ones the window offers. `FS=` takes `FFS`, `OFS`, `FFS-INTL`,
   `FFS-DC`, `DOS3`, `PFS3` or a number like `0x444F5303`. `MAXTRANSFER=`, `MASK=`,
   `BUFFERS=` and `BUFMEM=` take a number or the Edit dialog's preset names
