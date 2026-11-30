@@ -213,9 +213,10 @@ Shell: `BACKUP`, `VERIFY` and `RESTORE` (above).
   | Others | Exactly the same size |
 
   Restoring sets the partition's filesystem type to the backup's. A partition that
-  wasn't mounted is mounted afterwards.
+  wasn't mounted is mounted afterwards, unless it is marked "don't mount".
 - **`VERIFY`** returns 0 when the disk matches the backup and 5 when it differs, and
-  names what differs.
+  names what differs. It returns 10 when they can't be compared (another sector size,
+  a disk too small, or stopped with Ctrl-C).
 - **Refused:**
   - backing up or verifying the partition you booted from;
   - restoring anything onto the disk you booted from (boot from the HDPart floppy);
@@ -229,11 +230,13 @@ Shell: `BACKUP`, `VERIFY` and `RESTORE` (above).
   before anything is read.
 - A restore that is stopped or fails leaves that partition damaged. Restore it again.
 
-**MountList:** *Disk > Export MountList...* or `HDPart MOUNTLIST` writes a classic
-`DEVS:MountList` entry for every partition, or the one named, with all its settings.
+**MountList:** *Disk > Export MountList...* (every partition), *Partition > Export
+MountList...* (the selected one) or `HDPart MOUNTLIST` writes a classic
+`DEVS:MountList` entry for each, with all its settings.
 FFS partitions get `FileSystem = L:FastFileSystem`. For PFS3 and SFS the driver is in
 the partition table, so the entry has a commented-out `FileSystem` line to point at
-the handler on the machine that mounts it.
+the handler on the machine that mounts it; their `Mount = 1` is commented out too,
+so the entry isn't mounted with the wrong filesystem before you do.
 
 ## Credits & attribution
 

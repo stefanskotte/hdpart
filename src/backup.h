@@ -57,6 +57,11 @@ int bk_mask_ok(uint32_t addr, uint32_t bytes, uint32_t mask);
    0x00FFFFFE (Zorro II DMA) and 0. */
 void bk_strictest(const RdbModel *m, uint32_t *maxtransfer, uint32_t *mask, uint32_t *memtype);
 
+/* Does a Kickstart whose exec is this version have a driver for this DosType in
+   ROM? DOS\\0-3 from V36, DOS\\4-5 (DirCache) from V39, DOS\\6-7 (long names) from
+   V46 (3.1.4). Anything else needs a driver in the table. */
+int bk_rom_has(uint32_t dostype, uint32_t exec_version);
+
 /* Name a table block for a verify report: "RDSK", "PART DH0", "FSHD", "LSEG", "BADB" or "other". */
 void bk_block_name(const uint8_t blk[512], char out[40]);
 

@@ -177,7 +177,9 @@ static int dev_rw_n(DeviceHandle *h, ULONG block, ULONG count, UBYTE *buf, UWORD
     h->req->iotd_Req.io_Offset  = block * 512UL;
     h->req->iotd_Req.io_Actual  = 0;
     if (DoIO((struct IORequest *)h->req)) return (int)h->req->iotd_Req.io_Error;
-    return h->req->iotd_Req.io_Actual == count * 512UL ? 0 : IOERR_BADLENGTH;
+    /* a short transfer is an error; io_Actual left at 0 is a driver that doesn't set it */
+    if (h->req->iotd_Req.io_Actual == 0 || h->req->iotd_Req.io_Actual == count * 512UL) return 0;
+    return IOERR_BADLENGTH;
 }
 
 int dev_read_blocks(DeviceHandle *h, ULONG block, ULONG count, UBYTE *buf)

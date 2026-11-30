@@ -264,7 +264,7 @@ enum { IT_ABOUT=0, IT_ASL=1, IT_SAVE=3, IT_QUIT=5 };     /* Project items */
 enum { ID_SCAN=0, ID_LOAD=1, ID_REFRESH=3, ID_INIT=4, ID_FS=5, ID_QUICK=6,
        ID_BKTABLE=8, ID_RSTABLE=9, ID_VERIFY=10, ID_MOUNTLIST=11 };  /* Disk items   */
 enum { IP_NEW=0, IP_EDIT=1, IP_DELETE=2, IP_SPLIT=4, IP_RESIZE=5, IP_FORMAT=6,
-       IP_BACKUP=8, IP_RESTORE=9 }; /* Partition items */
+       IP_BACKUP=8, IP_RESTORE=9, IP_MOUNTLIST=10 }; /* Partition items */
 
 /* Enable/disable one menu item (menu,item) on the attached strip. */
 static void gui_menu_enable(UWORD menu, UWORD item, int on)
@@ -308,6 +308,7 @@ static void gui_update_buttons(void)
     gui_menu_enable(MN_DISK,    ID_MOUNTLIST, hasModel && g_model.num_parts > 0);
     gui_menu_enable(MN_PART,    IP_BACKUP,  hasSel);
     gui_menu_enable(MN_PART,    IP_RESTORE, hasSel);
+    gui_menu_enable(MN_PART,    IP_MOUNTLIST, hasSel);
 }
 
 /* Rebuild the partition rows, status text, map, table and details from g_model. */
@@ -388,6 +389,7 @@ static struct NewMenu g_newmenu[] = {
     {  NM_ITEM, NM_BARLABEL,     0,  0, 0, 0 },
     {  NM_ITEM, "Back up...",    0,  0, 0, 0 },
     {  NM_ITEM, "Restore...",    0,  0, 0, 0 },
+    {  NM_ITEM, "Export MountList...", 0, 0, 0, 0 },
     { NM_END, 0, 0, 0, 0, 0 }
 };
 static struct Gadget *build_gadgets(void)
@@ -1947,33 +1949,56 @@ static void gui_restore_table(void)
             "table may disturb them. Proceed?")) return;
     r = ops_restore_table(g_cur_driver, g_cur_unit, path, 1);           /* every check, no write */
     if (r != OB_OK) { bk_result("Restore table", r, ""); return; }
-    if (!gui_confirm("Restore table",
-            "Replace this disk's partition table with the one\n"
-            "in the backup? The partitions become the ones it\n"
-            "holds.")) return;
+    { static char g_rcmsg[360];
+      int q = 0;
+      s_cat(g_rcmsg, &q, "Replace this disk's partition table with the one\n"
+                         "in the backup? The partitions become the ones it\nholds.");
+      if (ops_why()[0]) { s_cat(g_rcmsg, &q, "\n\n"); s_cat(g_rcmsg, &q, ops_why()); }
+      g_rcmsg[q] = 0;
+      if (!gui_confirm("Restore table", g_rcmsg)) return; }
     r = ops_restore_table(g_cur_driver, g_cur_unit, path, 0);
     g_dirty = 0;
     gui_refresh_current();
-    bk_result("Restore table", r, "Restored and verified. Reboot so the partitions\nmount as restored.");
+    if (r != OB_OK && r != OB_REFUSED) {
+        static char g_rtmsg[360];
+        int q = 0;
+        s_cat(g_rtmsg, &q, ops_why()[0] ? ops_why() : "It didn't work.");
+        s_cat(g_rtmsg, &q, "\nThe partition table may be left damaged:\nrestore it again."); g_rtmsg[q] = 0;
+        gui_msg("Restore table", g_rtmsg);
+    } else bk_result("Restore table", r, "Restored and verified. Reboot so the partitions\nmount as restored.");
 }
 
 static uint32_t g_gv_diffs;
-static void gui_vdiff(uint32_t blk, const char *name) { (void)blk; (void)name; g_gv_diffs++; }
+static char g_gv_list[160];
+static int g_gv_p;
+static void gui_vdiff(uint32_t blk, const char *name)
+{
+    char num[12];
+    if (g_gv_diffs++ < 4) {                       /* the first few, like the command line */
+        num[u2s(num, blk)] = 0;
+        s_cat(g_gv_list, &g_gv_p, "\n  block "); s_cat(g_gv_list, &g_gv_p, num);
+        s_cat(g_gv_list, &g_gv_p, " ("); s_cat(g_gv_list, &g_gv_p, name); s_cat(g_gv_list, &g_gv_p, ")");
+        g_gv_list[g_gv_p] = 0;
+    }
+}
 
 static void gui_verify_backup(void)
 {
-    static char path[256], g_vfmsg[200];
+    static char path[256], g_vfmsg[400];
     BkHeader hd;
     uint32_t nd = 0, fd[4];
     int r, idx = -1, i, p = 0;
     if (!gui_pick_file("Verify which backup?", "RAM:", path, sizeof path)) return;
     if (ops_peek_kind(path, &hd) != 0) { gui_msg("Verify backup", "That file isn't an HDPart backup."); return; }
     if (hd.kind == BK_TABLE) {
-        g_gv_diffs = 0;
+        g_gv_diffs = 0; g_gv_p = 0; g_gv_list[0] = 0;
         r = ops_verify_table(g_cur_driver, g_cur_unit, path, gui_vdiff);
         if (r == OB_DIFFERS) {
             s_cat(g_vfmsg, &p, "The partition table on the disk differs from\nthe backup in ");
-            p += u2s(g_vfmsg + p, g_gv_diffs); s_cat(g_vfmsg, &p, " blocks."); g_vfmsg[p] = 0;
+            p += u2s(g_vfmsg + p, g_gv_diffs); s_cat(g_vfmsg, &p, " blocks:");
+            s_cat(g_vfmsg, &p, g_gv_list);
+            if (g_gv_diffs > 4) s_cat(g_vfmsg, &p, "\n  ...");
+            g_vfmsg[p] = 0;
             gui_msg("Verify backup", g_vfmsg);
         } else bk_result("Verify backup", r, "The partition table matches the backup.");
         return;
@@ -1998,20 +2023,26 @@ static void gui_verify_backup(void)
     if (r == OB_DIFFERS) {
         p = 0;
         s_cat(g_vfmsg, &p, g_model.parts[idx].name); s_cat(g_vfmsg, &p, " differs from the backup in ");
-        p += u2s(g_vfmsg + p, nd); s_cat(g_vfmsg, &p, " blocks."); g_vfmsg[p] = 0;
+        p += u2s(g_vfmsg + p, nd); s_cat(g_vfmsg, &p, " blocks,\nfirst at block");
+        for (i = 0; i < 4 && i < (int)nd; i++) { s_cat(g_vfmsg, &p, " "); p += u2s(g_vfmsg + p, fd[i]); }
+        s_cat(g_vfmsg, &p, "\n(counted from the partition's start)."); g_vfmsg[p] = 0;
         gui_msg("Verify backup", g_vfmsg);
     } else bk_result("Verify backup", r, "The partition matches the backup.");
 }
 
-static void gui_export_mountlist(void)
+/* index -1: every partition (Disk menu); else that one (Partition menu). */
+static void gui_export_mountlist(int index)
 {
     static char path[256];
     int r;
-    if (g_dirty && !gui_confirm("Export MountList",
+    if (g_dirty) {
+        if (index >= 0) { gui_msg("Export MountList", "Save the partition table first,\nthen export."); return; }
+        if (!gui_confirm("Export MountList",
             "You have unsaved changes. The MountList is made\n"
             "from the table on the disk, without them. Continue?")) return;
+    }
     if (!gui_pick_save("Save the MountList as", "RAM:", "MountList", path, sizeof path)) return;
-    r = ops_mountlist(g_cur_driver, g_cur_unit, -1, path);
+    r = ops_mountlist(g_cur_driver, g_cur_unit, index, path);
     bk_result("Export MountList", r, "The MountList was written.");
 }
 
@@ -4126,7 +4157,7 @@ int gui_run(void)
                             else if (it == ID_BKTABLE) gui_backup_table();
                             else if (it == ID_RSTABLE) gui_restore_table();
                             else if (it == ID_VERIFY) gui_verify_backup();
-                            else if (it == ID_MOUNTLIST) gui_export_mountlist();
+                            else if (it == ID_MOUNTLIST) gui_export_mountlist(-1);
                         } else if (mn == MN_PART) {
                             if (it == IP_NEW) gui_new();
                             else if (it == IP_EDIT) {
@@ -4151,6 +4182,10 @@ int gui_run(void)
                             else if (it == IP_RESTORE) {
                                 if (g_sel_part >= 0 && g_sel_part < g_model.num_parts)
                                     gui_restore_part(g_sel_part);
+                            }
+                            else if (it == IP_MOUNTLIST) {
+                                if (g_sel_part >= 0 && g_sel_part < g_model.num_parts)
+                                    gui_export_mountlist(g_sel_part);
                             }
                         }
                         mnum = mi ? mi->NextSelect : MENUNULL;

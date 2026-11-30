@@ -249,3 +249,12 @@ void bk_strictest(const RdbModel *m, uint32_t *maxtransfer, uint32_t *mask, uint
         *memtype |= p->bufmemtype;
     }
 }
+
+int bk_rom_has(uint32_t dostype, uint32_t exec_version)
+{
+    uint32_t v = dostype & 0xFFu;
+    if ((dostype & 0xFFFFFF00u) != 0x444F5300u || v > 7u) return 0;
+    if (v >= 6u) return exec_version >= 46u;
+    if (v >= 4u) return exec_version >= 39u;
+    return exec_version >= 36u;
+}

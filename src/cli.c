@@ -1191,7 +1191,8 @@ static int cli_progress(uint32_t done, uint32_t total, void *ud)
     if (SetSignal(0, SIGBREAKF_CTRL_C) & SIGBREAKF_CTRL_C) return 1;
     return 0;
 }
-static void dots_end(void) { if (g_dots) o_s("\n"); g_dots = 0; }
+static int g_open;   /* "Backing up DH1 " is waiting for its dots and newline */
+static void dots_end(void) { if (g_dots || g_open) o_s("\n"); g_dots = 0; g_open = 0; }
 
 /* The disk or partition a backup verb names: PART, else DRIVER and UNIT. */
 static int bk_target(LONG part, LONG drv, LONG unit, const char *tmpl, Target *t)
@@ -1235,9 +1236,9 @@ static int cmd_backup(const char *rest)
         r = ops_backup_table(t.driver, t.unit, (const char *)a[3]);
         if (r == OB_OK) { o_s("Saved the partition table of "); o_disk(t.driver, t.unit); o_s(" to "); o_s((const char *)a[3]); o_s(".\n"); }
     } else {
-        o_s("Backing up "); o_s(t.part.name); o_s(" ");
+        o_s("Backing up "); o_s(t.part.name); o_s(" "); g_open = !g_mute;
         r = ops_backup_part(t.driver, t.unit, t.index, (const char *)a[3], &pr);
-        if (r == OB_OK) { dots_end(); o_s("Saved "); o_s(t.part.name); o_s(" to "); o_s((const char *)a[3]); o_s(".\n"); }
+        if (r == OB_OK) { dots_end(); o_s("Saved "); o_s(t.part.name); o_s(" to "); o_s((const char *)a[3]); o_s(".\n"); o_note(); }
     }
     rc = r == OB_OK ? RC_SAME : ob_fail(r, RC_FAILED);
     parse_done();
@@ -1269,7 +1270,7 @@ static int cmd_verify(const char *rest)
         r = ops_verify_table(t.driver, t.unit, (const char *)a[3], vdiff);
         if (r == OB_DIFFERS) { g_mute = 0; o_s("The partition table of "); o_disk(t.driver, t.unit); o_s(" differs from the backup ("); o_u(g_vdiffs); o_s(" blocks).\n"); }
     } else {
-        o_s("Comparing "); o_s(t.part.name); o_s(" ");
+        o_s("Comparing "); o_s(t.part.name); o_s(" "); g_open = !g_mute;
         r = ops_verify_part(t.driver, t.unit, t.index, (const char *)a[3], &pr, &nd, fd);
         dots_end();
         if (r == OB_DIFFERS) {
@@ -1279,8 +1280,9 @@ static int cmd_verify(const char *rest)
             o_s(" (counted from the partition's start).\n");
         }
     }
-    if (r == OB_OK) { o_s("It matches the backup.\n"); rc = RC_SAME; }
-    else if (r == OB_DIFFERS) rc = RC_WRITTEN;
+    if (r == OB_OK) { o_s("It matches the backup.\n"); o_note(); rc = RC_SAME; }
+    else if (r == OB_DIFFERS) { o_note(); rc = RC_WRITTEN; }
+    else if (r == OB_STOPPED) { ob_fail(r, RC_REFUSED); rc = RC_REFUSED; }   /* not compared */
     else rc = ob_fail(r, RC_REFUSED);
     parse_done();
     return rc;
@@ -1309,7 +1311,7 @@ static int cmd_restore(const char *rest)
     r = t.index < 0 ? ops_restore_table(t.driver, t.unit, (const char *)a[3], 1)
                     : ops_restore_part(t.driver, t.unit, t.index, (const char *)a[3], 1, 0);
     if (r != OB_OK) { rc = ob_fail(r, RC_REFUSED); parse_done(); return rc; }
-    if (t.index < 0) { o_s("The partition table of "); o_disk(t.driver, t.unit); o_s(" would be replaced by the one in the backup.\n"); }
+    if (t.index < 0) { o_s("The partition table of "); o_disk(t.driver, t.unit); o_s(" would be replaced by the one in the backup.\n"); o_note(); }
     else { o_s(t.part.name); o_s(" would be overwritten with "); o_s(hd.part_name); o_s(" from the backup. All data on it now is lost,\nand if the restore is stopped or fails, the partition is left damaged.\n"); }
     if (test) { o_s("TEST: nothing was written.\n"); parse_done(); return RC_WRITTEN; }
     if (!a[4]) { parse_done(); return refuse("add FORCE to restore it.", 0, 0); }
@@ -1319,7 +1321,7 @@ static int cmd_restore(const char *rest)
         r = ops_restore_table(t.driver, t.unit, (const char *)a[3], 0);
         if (r == OB_OK) { o_s("Restored. "); o_note(); o_s("Reboot so the partitions mount as restored.\n"); }
     } else {
-        o_s("Restoring "); o_s(t.part.name); o_s(" ");
+        o_s("Restoring "); o_s(t.part.name); o_s(" "); g_open = !g_mute;
         r = ops_restore_part(t.driver, t.unit, t.index, (const char *)a[3], 0, &pr);
         if (r == OB_OK) { dots_end(); o_s("Restored "); o_s(t.part.name); o_s(".\n"); o_note(); }
     }

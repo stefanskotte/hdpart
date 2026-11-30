@@ -1,5 +1,6 @@
 #include <exec/types.h>
 #include <exec/memory.h>
+#include <exec/execbase.h>
 #include <dos/dos.h>
 #include <dos/dosextens.h>
 #include <proto/exec.h>
@@ -354,10 +355,19 @@ int ops_verify_table(const char *drv, uint32_t unit, const char *path,
     uint32_t i;
     int r = OB_OK, differs = 0;
     char name[40];
+    static DeviceInfo vi;
 
     why_clear();
     if ((r = open_backup(path, BK_TABLE, &hd, &fh)) != OB_OK) return r;
     if (!(h = open_disk(drv, unit))) { Close(fh); return OB_READ; }
+    memset(&vi, 0, sizeof vi);
+    if (dev_geometry(h, &vi) || !vi.has_media) { Close(fh); dev_close(h); return refused("the disk reports no size; is a card in the drive?"); }
+    if ((vi.block_bytes ? vi.block_bytes : 512u) != hd.block_bytes) {
+        Close(fh); dev_close(h); return refused("the disk's sector size differs from the backup's, so they can't be compared.");
+    }
+    if (vi.total_blocks < hd.count) {
+        Close(fh); dev_close(h); return refused("the disk is smaller than the backup's table area, so they can't be compared.");
+    }
     for (i = 0; i < hd.count && r == OB_OK; i++) {
         if (fread_all(fh, g_blk2, 512)) { r = refused("the backup file is shorter than its header says."); break; }
         if (dev_read_block(h, i, g_blk)) { why_s("couldn't read block "); why_u(i); why_s(" of the disk."); r = OB_READ; break; }
@@ -372,6 +382,21 @@ int ops_verify_table(const char *drv, uint32_t unit, const char *path,
     return r;
 }
 
+/* A note when the disk's model differs from the one the table backup was made from. */
+static void model_note(DeviceHandle *h, const BkHeader *hd)
+{
+    static DeviceInfo mi;
+    int i;
+    memset(&mi, 0, sizeof mi);
+    dev_inquiry_model(h, mi.model);
+    for (i = 0; i < 40 && (mi.model[i] || hd->model[i]); i++)
+        if (mi.model[i] != hd->model[i]) {
+            why_clear(); why_s("note: the backup was made from \""); why_s(hd->model);
+            why_s("\", this disk is \""); why_s(mi.model); why_s("\".");
+            break;
+        }
+}
+
 int ops_restore_table(const char *drv, uint32_t unit, const char *path, int test)
 {
     static BkHeader hd;
@@ -380,7 +405,7 @@ int ops_restore_table(const char *drv, uint32_t unit, const char *path, int test
     DeviceHandle *h;
     BPTR fh;
     Buf b;
-    int r, n = 0, fit, i;
+    int r, n = 0, fit;
 
     why_clear();
     if ((r = open_backup(path, BK_TABLE, &hd, &fh)) != OB_OK) return r;
@@ -399,22 +424,14 @@ int ops_restore_table(const char *drv, uint32_t unit, const char *path, int test
         return OB_REFUSED;
     }
     if (!file_long_enough(fh, &hd)) { Close(fh); dev_close(h); return short_file(); }
-    if (test) { Close(fh); dev_close(h); return OB_OK; }
+    if (test) { model_note(h, &hd); Close(fh); dev_close(h); return OB_OK; }
     rdb_model_free(&g_om);
     if (rdb_parse(&g_om, dev_block_io, h) != RDB_OK) { rdb_model_free(&g_om); memset(&g_om, 0, sizeof g_om); }   /* no table: the safest settings */
     if (table_buf(&b)) { Close(fh); dev_close(h); return refused("not enough memory the controller can reach (BufMemType and Mask)."); }
     r = file_check(fh, &hd, &b, 0);
     if (r == OB_OK) r = copy_in(h, 0, hd.count, fh, &b, 0, 0, hd.count);
     Close(fh); buf_free(&b);
-    if (r == OB_OK) {
-        dev_inquiry_model(h, di.model);
-        for (i = 0; i < 40 && (di.model[i] || hd.model[i]); i++)
-            if (di.model[i] != hd.model[i]) {
-                why_clear(); why_s("note: the backup was made from \""); why_s(hd.model);
-                why_s("\", this disk is \""); why_s(di.model); why_s("\".");
-                break;
-            }
-    }
+    if (r == OB_OK) model_note(h, &hd);
     dev_close(h);
     return r;
 }
@@ -516,7 +533,15 @@ static int inhibit(const PartInfo *pi, int on)
 {
     int tries;
     if (!pi->live[0]) return 1;
-    if (!on) return Inhibit((STRPTR)pi->colon, DOSFALSE) ? 1 : 0;
+    if (!on) {
+        for (tries = 0; tries < 10; tries++) {
+            if (Inhibit((STRPTR)pi->colon, DOSFALSE)) return 1;
+            Delay(25);
+        }
+        if (g_why[0]) why_s("\n");
+        why_s("note: "); why_s(pi->live); why_s(" is still locked; reboot to use it again.");
+        return 0;
+    }
     for (tries = 0; tries < 10; tries++) {
         if (Inhibit((STRPTR)pi->colon, DOSTRUE)) return 1;
         g_inhibit_err = IoErr();
@@ -639,7 +664,7 @@ int ops_verify_part(const char *drv, uint32_t unit, int index, const char *path,
 static int has_driver(uint32_t dostype)
 {
     int i;
-    if ((dostype & 0xFFFFFF00u) == 0x444F5300u) return 1;      /* the ROM's */
+    if (bk_rom_has(dostype, SysBase->LibNode.lib_Version)) return 1;   /* this Kickstart's ROM has it */
     for (i = 0; i < g_om.num_fs; i++)
         if ((g_om.fs[i].dos_type & 0xFFFFFF00u) == (dostype & 0xFFFFFF00u)) return 1;
     return 0;
@@ -722,7 +747,7 @@ int ops_restore_part(const char *drv, uint32_t unit, int index, const char *path
             }
             if (inh) inhibit(pi, 0);
         }
-        if (r == OB_OK && !pi->live[0]) {
+        if (r == OB_OK && !pi->live[0] && !(pi->flags & 2u)) {   /* not if marked "don't mount" */
             /* mount it the way Format mounts a fresh partition; a failure here is only a note */
             if (format_mount_partition(drv, unit, &g_om, index) != FMT_OK) {
                 why_clear(); why_s("note: restored, but it couldn't be mounted now; it mounts after a reboot.");

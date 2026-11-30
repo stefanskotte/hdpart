@@ -351,9 +351,9 @@ async function backup(key, ks) {
       'If EXISTS DH0:keep.hdpb\nEcho >>LOG:rc.txt kept 1\nEndIf\n',
       run('prself', 'RESTORE DH0 FROM=DH0:self.hdpb FORCE'),
       run('prnf', 'RESTORE DH1 FROM=LOG:dh0.hdpb'),
-      // CD only when the restore worked: an unmounted DH1: would wait on a requester
-      'HDPart >LOG:pr.txt RESTORE DH1 FROM=LOG:dh0.hdpb FORCE\nSet prc $RC\nEcho >>LOG:rc.txt pr $prc\n',
-      'If $prc EQ 5\nCD DH1:\nEcho >>LOG:rc.txt cd1 $RC\nCD LOG:\nEndIf\n',
+      run('pr', 'RESTORE DH1 FROM=LOG:dh0.hdpb FORCE'),
+      // DH1 is marked "don't mount": the restore leaves it unmounted
+      run('pshow', 'SHOW DH1'),
       run('pv1', 'VERIFY DH1 FROM=LOG:dh0.hdpb'),
       run('psmall', 'RESTORE T0 FROM=LOG:dh0.hdpb FORCE'),
       run('psfs', 'RESTORE DH2 FROM=LOG:sfs.hdpb FORCE'),
@@ -381,7 +381,7 @@ async function backup(key, ks) {
   const rc = s.rc();
   await s.step('Return codes', () => {
     const want = { tb: 0, tset: 5, tv1: 5, trnf: 10, trtest: 5, tr: 5, tv2: 0, trmnt: 10, trkind: 10, pb: 0, cd0: 0, pbself: 10, kept: 1, prself: 10, pv: 0,
-      prnf: 10, pr: 5, cd1: 0, pv1: 0, psmall: 10, psfs: 10, pshort: 10, ml: 0, ml1: 0 };
+      prnf: 10, pr: 5, pshow: 0, pv1: 0, psmall: 10, psfs: 10, pshort: 10, ml: 0, ml1: 0 };
     for (const [k, v] of Object.entries(want)) eq(rc[k], v, `${k} return code`);
   });
   await s.step('What the commands said', () => {
@@ -397,6 +397,8 @@ async function backup(key, ks) {
     has(s.log('psmall.txt'), 'needs exactly', 'restore onto a smaller partition');
     has(s.log('psfs.txt'), 'SFS', 'SFS backup elsewhere');
     has(s.log('pshort.txt'), 'shorter than its header', 'truncated backup');
+    ok(!s.log('pshow.txt').includes('Mounted      DH1:'), 'DH1, marked "don\'t mount", stays unmounted after RESTORE');
+    ok(!/Backing up DH\d \S/.test(s.log('pbself.txt')), 'a refusal starts on its own line');
   });
   await s.step('Card 2: the table restored byte for byte', () => {
     const before = readFileSync(`${s.dir}/card2-before.hdf`), after = readFileSync(s.card2), file = readFileSync(`${s.dir}/log/table.hdpb`);

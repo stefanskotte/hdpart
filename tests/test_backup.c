@@ -231,8 +231,22 @@ static void test_strictest(void)
     CHECK(mem == 3u);                                       /* any partition's memory needs */
 }
 
+static void test_rom_has(void)
+{
+    CHECK(bk_rom_has(0x444F5301u, 37) == 1);   /* FFS on 2.04 */
+    CHECK(bk_rom_has(0x444F5303u, 37) == 1);   /* FFS Intl on 2.04 */
+    CHECK(bk_rom_has(0x444F5305u, 37) == 0);   /* DirCache needs 3.0 */
+    CHECK(bk_rom_has(0x444F5305u, 39) == 1);
+    CHECK(bk_rom_has(0x444F5307u, 40) == 0);   /* long names need 3.1.4 */
+    CHECK(bk_rom_has(0x444F5306u, 46) == 1);
+    CHECK(bk_rom_has(0x444F5307u, 47) == 1);
+    CHECK(bk_rom_has(0x444F5308u, 47) == 0);   /* no such ROM type */
+    CHECK(bk_rom_has(0x50465303u, 47) == 0);   /* PFS3 is never in ROM */
+}
+
 int main(void)
 {
+    test_rom_has();
     test_mask_ok();
     test_strictest();
     test_header_roundtrip();

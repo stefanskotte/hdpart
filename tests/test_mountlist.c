@@ -77,6 +77,9 @@ static void test_sfs_and_short(void)
     env[16] = 0x53465300u;
     CHECK(ml_entry(out, sizeof out, "DH2", "scsi.device", 0, 0, 0, env, 17, &fs) > 0);
     CHECK(strstr(out, "/* FileSystem = L:SmartFilesystem */") != 0);
+    /* FileSystem is commented out, so Mount = 1 would mount it with the ROM's FFS */
+    CHECK(strstr(out, "\n    Mount = 1") == 0);
+    CHECK(strstr(out, "/* Mount = 1 */") != 0);
 
     /* de_TableSize 11: the fields after Buffers take the defaults rdb_parse reads */
     env_ffs(env); env[0] = 11;

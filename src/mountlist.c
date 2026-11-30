@@ -92,7 +92,9 @@ int ml_entry(char *out, int outsz, const char *name, const char *driver, uint32_
         else if (fam == 0x53465300u) put_s(&o, "    /* FileSystem = L:SmartFilesystem */\n");
         else put_s(&o, "    /* FileSystem = L: */\n");
     }
-    if (!(flags & 2u)) put_s(&o, "    Mount = 1\n");
+    if (!(flags & 2u))
+        /* with FileSystem commented out, Mount = 1 would mount it with the ROM's FFS */
+        put_s(&o, fam == 0x444F5300u ? "    Mount = 1\n" : "    /* Mount = 1 */\n");
     put_s(&o, "#\n");
     if (o.bad) { out[0] = 0; return -1; }
     *o.p = 0;
