@@ -254,6 +254,13 @@ int rdb_patch_part_block(uint8_t *blk, const RdbPartPatch *pp, int *changed);
 int rdb_patch_part(BlockIO io, void *ctx, int index, const RdbPartition *expect,
                    const RdbPartPatch *pp, int write, int *changed);
 
+/* Read partition `index`'s PART block (chain order, as rdb_parse numbers them).
+   env[0..*n-1] as stored, *n = de_TableSize+1 capped at max; *flags = pb_Flags,
+   *devflags = pb_DevFlags, *first_block = the PART block's number.
+   Returns RDB_OK, RDB_ERR_NO_RDB, RDB_ERR_IO or RDB_ERR_RANGE. */
+int rdb_read_part_env(BlockIO io, void *ctx, int index, uint32_t *env, uint32_t max,
+                      uint32_t *n, uint32_t *flags, uint32_t *devflags, uint32_t *first_block);
+
 /* rdb_Flags of the disk's RDSK block (all bits, as stored). Returns RDB_OK,
    RDB_ERR_NO_RDB or RDB_ERR_IO; *flags is 0 unless RDB_OK. */
 int rdb_disk_flags(BlockIO io, void *ctx, uint32_t *flags);

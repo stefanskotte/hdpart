@@ -650,14 +650,11 @@ int rdb_patch_part_block(uint8_t *blk, const RdbPartPatch *pp, int *changed)
 
 static int find_rdsk_block(BlockIO io, void *ctx, uint8_t *blk);
 
-int rdb_patch_part(BlockIO io, void *ctx, int index, const RdbPartition *expect,
-                   const RdbPartPatch *pp, int write, int *changed)
+/* Read partition `index`'s PART block (chain order) into blk; *where = its block. */
+static int find_part_block(BlockIO io, void *ctx, int index, uint8_t *blk, uint32_t *where)
 {
-    uint8_t blk[RDB_BLOCK_BYTES], chk[RDB_BLOCK_BYTES];
     uint32_t ptr;
-    int i, r, n;
-    *changed = 0;
-    r = find_rdsk_block(io, ctx, blk);
+    int i, r = find_rdsk_block(io, ctx, blk);
     if (r < 0) return RDB_ERR_IO;
     if (r == 0) return RDB_ERR_NO_RDB;
     if (index < 0) return RDB_ERR_RANGE;
@@ -670,6 +667,38 @@ int rdb_patch_part(BlockIO io, void *ctx, int index, const RdbPartition *expect,
         if (i == index) break;
         ptr = be_get32(blk + PART_o_Next);
     }
+    *where = ptr;
+    return RDB_OK;
+}
+
+int rdb_read_part_env(BlockIO io, void *ctx, int index, uint32_t *env, uint32_t max,
+                      uint32_t *n, uint32_t *flags, uint32_t *devflags, uint32_t *first_block)
+{
+    uint8_t blk[RDB_BLOCK_BYTES];
+    uint32_t ptr, ts, i, k;
+    int r = find_part_block(io, ctx, index, blk, &ptr);
+    if (r != RDB_OK) return r;
+    ts = env_get(blk, DE_TableSize);
+    k = ts + 1u;
+    if (k > 20u) k = 20u;                 /* the DosEnvec area holds 20 longs */
+    if (k > max) k = max;
+    for (i = 0; i < k; i++) env[i] = env_get(blk, i);
+    *n = k;
+    *flags = be_get32(blk + PART_o_Flags);
+    *devflags = be_get32(blk + PART_o_DevFlags);
+    *first_block = ptr;
+    return RDB_OK;
+}
+
+int rdb_patch_part(BlockIO io, void *ctx, int index, const RdbPartition *expect,
+                   const RdbPartPatch *pp, int write, int *changed)
+{
+    uint8_t blk[RDB_BLOCK_BYTES], chk[RDB_BLOCK_BYTES];
+    uint32_t ptr;
+    int i, r, n;
+    *changed = 0;
+    r = find_part_block(io, ctx, index, blk, &ptr);
+    if (r != RDB_OK) return r;
     /* still the partition the caller read? */
     n = blk[PART_o_DriveName];
     if (n > RDB_NAME_LEN - 1) n = RDB_NAME_LEN - 1;

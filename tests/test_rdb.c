@@ -874,6 +874,35 @@ static void test_patch_part(void)
     rdb_model_free(&m);
 }
 
+static void test_read_part_env(void)
+{
+    RdbModel m;
+    uint32_t env[20], n = 0, flags = 0, devflags = 9, first = 0, pb;
+    memset(g_ram, 0, sizeof(g_ram));
+    rdb_init_model(&m, 996, 16, 63);
+    CHECK(rdb_add_partition(&m, "DH0", 50, RDB_DOSTYPE_FFS_INTL) == RDB_OK);
+    CHECK(rdb_add_partition(&m, "DH1", 50, 0x50465303u) == RDB_OK);
+    m.parts[1].bootable = 0; m.parts[1].flags = RDB_PBFF_NOMOUNT;
+    CHECK(rdb_serialize(&m, ram_io, 0) == RDB_OK);
+
+    CHECK(rdb_read_part_env(ram_io, 0, 1, env, 20, &n, &flags, &devflags, &first) == RDB_OK);
+    CHECK(n == 17 && env[0] == 16);
+    CHECK(env[9] == m.parts[1].low_cyl && env[10] == m.parts[1].high_cyl && env[16] == 0x50465303u);
+    CHECK((flags & RDB_PBFF_NOMOUNT) != 0 && devflags == 0);
+    CHECK(be_get32(g_ram[first]) == 0x50415254u);          /* 'PART' */
+    pb = first;
+
+    /* a table written short by another tool: de_TableSize 11 */
+    be_put32(g_ram[pb] + 128, 11);
+    rdb_set_checksum(g_ram[pb], be_get32(g_ram[pb] + 4), 8);
+    CHECK(rdb_read_part_env(ram_io, 0, 1, env, 20, &n, &flags, &devflags, &first) == RDB_OK);
+    CHECK(n == 12);
+    CHECK(rdb_read_part_env(ram_io, 0, 1, env, 5, &n, &flags, &devflags, &first) == RDB_OK);
+    CHECK(n == 5);
+    CHECK(rdb_read_part_env(ram_io, 0, 5, env, 20, &n, &flags, &devflags, &first) == RDB_ERR_RANGE);
+    rdb_model_free(&m);
+}
+
 int main(int argc, char **argv)
 {
     if (argc >= 2 && strcmp(argv[1], "--emit") == 0) {
@@ -956,6 +985,7 @@ int main(int argc, char **argv)
     test_geometry_agrees();
     test_cap_cylinders();
     test_patch_part();
+    test_read_part_env();
     if (g_fail) { printf("%d CHECK(s) FAILED\n", g_fail); return 1; }
     printf("ALL TESTS PASSED\n");
     return 0;
