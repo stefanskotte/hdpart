@@ -261,8 +261,10 @@ static void gui_status(const char *s)
 /* FULLMENUNUM indices (menu,item) for enable/disable + dispatch readability. */
 enum { MN_PROJECT=0, MN_DISK=1, MN_PART=2 };
 enum { IT_ABOUT=0, IT_ASL=1, IT_SAVE=3, IT_QUIT=5 };     /* Project items */
-enum { ID_SCAN=0, ID_LOAD=1, ID_REFRESH=3, ID_INIT=4, ID_FS=5, ID_QUICK=6 };  /* Disk items   */
-enum { IP_NEW=0, IP_EDIT=1, IP_DELETE=2, IP_SPLIT=4, IP_RESIZE=5, IP_FORMAT=6 }; /* Partition items */
+enum { ID_SCAN=0, ID_LOAD=1, ID_REFRESH=3, ID_INIT=4, ID_FS=5, ID_QUICK=6,
+       ID_BKTABLE=8, ID_RSTABLE=9, ID_VERIFY=10, ID_MOUNTLIST=11 };  /* Disk items   */
+enum { IP_NEW=0, IP_EDIT=1, IP_DELETE=2, IP_SPLIT=4, IP_RESIZE=5, IP_FORMAT=6,
+       IP_BACKUP=8, IP_RESTORE=9 }; /* Partition items */
 
 /* Enable/disable one menu item (menu,item) on the attached strip. */
 static void gui_menu_enable(UWORD menu, UWORD item, int on)
@@ -300,6 +302,12 @@ static void gui_update_buttons(void)
     gui_menu_enable(MN_PART,    IP_SPLIT,   hasGeo);
     gui_menu_enable(MN_PART,    IP_RESIZE,  hasSel);
     gui_menu_enable(MN_PART,    IP_FORMAT,  hasSel);
+    gui_menu_enable(MN_DISK,    ID_BKTABLE, hasModel);
+    gui_menu_enable(MN_DISK,    ID_RSTABLE, g_cur_unitidx >= 0);
+    gui_menu_enable(MN_DISK,    ID_VERIFY,  g_cur_unitidx >= 0);
+    gui_menu_enable(MN_DISK,    ID_MOUNTLIST, hasModel && g_model.num_parts > 0);
+    gui_menu_enable(MN_PART,    IP_BACKUP,  hasSel);
+    gui_menu_enable(MN_PART,    IP_RESTORE, hasSel);
 }
 
 /* Rebuild the partition rows, status text, map, table and details from g_model. */
@@ -364,6 +372,11 @@ static struct NewMenu g_newmenu[] = {
     {  NM_ITEM, "Init Disk...", "I", 0, 0, 0 },
     {  NM_ITEM, "Filesystems...", "Y", 0, 0, 0 },
     {  NM_ITEM, "Quick setup...", 0, 0, 0, 0 },
+    {  NM_ITEM, NM_BARLABEL,     0,  0, 0, 0 },
+    {  NM_ITEM, "Back up table...", 0, 0, 0, 0 },
+    {  NM_ITEM, "Restore table...", 0, 0, 0, 0 },
+    {  NM_ITEM, "Verify backup...", 0, 0, 0, 0 },
+    {  NM_ITEM, "Export MountList...", 0, 0, 0, 0 },
     { NM_TITLE, "Partition",     0,  0, 0, 0 },
     {  NM_ITEM, "New",          "N", 0, 0, 0 },
     {  NM_ITEM, "Edit...",      "E", 0, 0, 0 },
@@ -372,6 +385,9 @@ static struct NewMenu g_newmenu[] = {
     {  NM_ITEM, "Split...",     "T", 0, 0, 0 },
     {  NM_ITEM, "Resize...",    "R", 0, 0, 0 },
     {  NM_ITEM, "Format...",    "O", 0, 0, 0 },
+    {  NM_ITEM, NM_BARLABEL,     0,  0, 0, 0 },
+    {  NM_ITEM, "Back up...",    0,  0, 0, 0 },
+    {  NM_ITEM, "Restore...",    0,  0, 0, 0 },
     { NM_END, 0, 0, 0, 0, 0 }
 };
 static struct Gadget *build_gadgets(void)
@@ -1752,6 +1768,284 @@ static void gui_format(int index)
             break;
         }
     }
+}
+
+/* ---- Backups and MountList export ---- */
+
+static int str_eq_nocase(const char *a, const char *b)
+{
+    for (;; a++, b++) {
+        char x = *a, y = *b;
+        if (x >= 'a' && x <= 'z') x -= 32;
+        if (y >= 'a' && y <= 'z') y -= 32;
+        if (x != y) return 0;
+        if (!x) return 1;
+    }
+}
+
+/* Pick a file to write: an ASL save requester when asl.library is there (V37 takes
+   FILF_SAVE through ASL_FuncFlags, V38+ ASLFR_DoSaveMode), else the typed path. */
+static int gui_pick_save(const char *title, const char *drawer, const char *file, char *out, int outsz)
+{
+    struct FileRequester *fr;
+    int ok = 0;
+    if (!AslBase) {
+        static char init[80];
+        int p = 0;
+        s_cat(init, &p, drawer); s_cat(init, &p, file); init[p] = 0;
+        return gui_path_dialog(title, init, out, outsz);
+    }
+    fr = (struct FileRequester *)AllocAslRequestTags(ASL_FileRequest,
+            ASLFR_TitleText,     (ULONG)title,
+            ASLFR_InitialDrawer, (ULONG)drawer,
+            ASLFR_InitialFile,   (ULONG)file,
+            ASL_FuncFlags,       FILF_SAVE,
+            ASLFR_DoSaveMode,    TRUE,
+            ASLFR_Window,        (ULONG)(g_dlgwin ? g_dlgwin : g_win),
+            ASLFR_Screen,        (ULONG)g_scr,
+            ASLFR_SleepWindow,   TRUE,
+            ASLFR_PopToFront,    TRUE,
+            ASLFR_Activate,      TRUE,
+            TAG_END);
+    if (!fr) { gui_msg(title, "Could not open the file requester."); return 0; }
+    if (AslRequest(fr, 0)) {
+        int j = 0; const char *d = (const char *)fr->fr_Drawer;
+        while (d && d[j] && j < outsz - 1) { out[j] = d[j]; j++; }
+        out[j] = 0;
+        AddPart((STRPTR)out, (CONST_STRPTR)fr->fr_File, outsz);
+        ok = out[0] != 0 && fr->fr_File && fr->fr_File[0];
+    }
+    FreeAslRequest(fr);
+    return ok;
+}
+
+/* A small progress window with a Stop button, for the partition copies. */
+static struct Window *g_pw;
+static struct Gadget *g_pwg;
+static char g_pwline[48], g_pwbase[32];
+static int  g_pwpct;
+
+static void prog_draw(void)
+{
+    struct RastPort *rp;
+    if (!g_pw) return;
+    rp = g_pw->RPort;
+    EraseRect(rp, g_leftb + 4, g_topb + 4, g_pw->Width - g_pw->BorderRight - 4, g_topb + 26);
+    gui_draw_text(g_pw, g_pwline, g_leftb + 12, g_topb + 6);
+}
+
+static void prog_open(const char *title, const char *what)
+{
+    struct NewGadget ng;
+    struct Gadget *g;
+    int w = 300, h, L = 0, T = 0, p = 0;
+    g_pwg = 0; g_pw = 0; g_pwpct = -1;
+    if (g_headless) return;
+    s_cat(g_pwline, &p, what); g_pwline[p] = 0;
+    p = 0; s_cat(g_pwbase, &p, what); g_pwbase[p] = 0;
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wincompatible-pointer-types"
+    g = CreateContext(&g_pwg);
+#pragma GCC diagnostic pop
+    if (!g) return;
+    h = g_topb + 30 + 14 + 8 + g_scr->WBorBottom;
+    ng.ng_TextAttr = &g_font; ng.ng_VisualInfo = g_vi; ng.ng_Flags = 0;
+    ng.ng_LeftEdge = (w - 90) / 2; ng.ng_TopEdge = g_topb + 30; ng.ng_Width = 90; ng.ng_Height = 14;
+    ng.ng_GadgetText = (UBYTE *)"Stop"; ng.ng_GadgetID = 1;
+    g = CreateGadget(BUTTON_KIND, g, &ng, TAG_END);
+    if (!g) { FreeGadgets(g_pwg); g_pwg = 0; return; }
+    dlg_center(w, h, &L, &T);
+    g_pw = dlg_open_flags(title, L, T, w, h, BUTTONIDCMP, g_pwg, 0);
+    if (!g_pw) { FreeGadgets(g_pwg); g_pwg = 0; return; }
+    GT_RefreshWindow(g_pw, 0);
+    prog_draw();
+}
+
+/* OpsProgress callback: show the percentage; nonzero when Stop was pressed. */
+static int prog_cb(uint32_t done, uint32_t total, void *ud)
+{
+    struct IntuiMessage *im;
+    int stop = 0, pct;
+    (void)ud;
+    if (!g_pw) return 0;
+    pct = total ? (int)(done / (total / 100u + 1u)) : 100;
+    if (pct > 100) pct = 100;
+    if (pct != g_pwpct) {
+        int p = 0;
+        s_cat(g_pwline, &p, g_pwbase); s_cat(g_pwline, &p, " ");
+        p += u2s(g_pwline + p, (ULONG)pct);
+        g_pwline[p++] = '%'; g_pwline[p] = 0;
+        g_pwpct = pct;
+        prog_draw();
+    }
+    while ((im = GT_GetIMsg(g_pw->UserPort)) != 0) {
+        ULONG cl = im->Class;
+        GT_ReplyIMsg(im);
+        if (cl == IDCMP_GADGETUP) stop = 1;
+        else if (cl == IDCMP_REFRESHWINDOW) { GT_BeginRefresh(g_pw); prog_draw(); GT_EndRefresh(g_pw, TRUE); }
+    }
+    return stop;
+}
+
+static void prog_close(void)
+{
+    dlg_close(g_pw, g_pwg);
+    g_pw = 0; g_pwg = 0;
+}
+
+/* The result of an ops_* call, as a message. */
+static void bk_result(const char *title, int r, const char *okmsg)
+{
+    static char msg[320];
+    int p = 0;
+    if (r == OB_OK) {
+        s_cat(msg, &p, okmsg);
+        if (ops_why()[0]) { s_cat(msg, &p, "\n"); s_cat(msg, &p, ops_why()); }
+    } else if (r == OB_STOPPED) s_cat(msg, &p, "Stopped.");
+    else s_cat(msg, &p, ops_why()[0] ? ops_why() : "It didn't work.");
+    msg[p] = 0;
+    gui_msg(title, msg);
+}
+
+static void gui_backup_table(void)
+{
+    static char path[256];
+    int r;
+    if (g_dirty && !gui_confirm("Back up table",
+            "You have unsaved changes. The backup holds the\n"
+            "table as it is on the disk, without them. Continue?")) return;
+    if (!gui_pick_save("Save the table backup as", "RAM:", "Table.hdpb", path, sizeof path)) return;
+    r = ops_backup_table(g_cur_driver, g_cur_unit, path);
+    bk_result("Back up table", r, "The partition table was saved.");
+}
+
+static void gui_restore_table(void)
+{
+    static char path[256], names[8][8];
+    BkHeader hd;
+    DevLiveness lv;
+    int nn = 0, r;
+    if (g_dirty && !gui_confirm("Restore table", "Discard your unsaved changes?")) return;
+    if (!gui_pick_file("Restore which table backup?", "RAM:", path, sizeof path)) return;
+    if (ops_peek_kind(path, &hd) != 0) { gui_msg("Restore table", "That file isn't an HDPart backup."); return; }
+    if (hd.kind != BK_TABLE) { gui_msg("Restore table", "That is a partition backup. Use\nPartition > Restore... for it."); return; }
+    lv = safety_classify(g_cur_driver, g_cur_unit, names, 8, &nn);
+    if (lv == DEV_MOUNTED && !gui_confirm("Restore table",
+            "This disk has mounted volumes. Replacing its\n"
+            "table may disturb them. Proceed?")) return;
+    r = ops_restore_table(g_cur_driver, g_cur_unit, path, 1);           /* every check, no write */
+    if (r != OB_OK) { bk_result("Restore table", r, ""); return; }
+    if (!gui_confirm("Restore table",
+            "Replace this disk's partition table with the one\n"
+            "in the backup? The partitions become the ones it\n"
+            "holds.")) return;
+    r = ops_restore_table(g_cur_driver, g_cur_unit, path, 0);
+    g_dirty = 0;
+    gui_refresh_current();
+    bk_result("Restore table", r, "Restored and verified. Reboot so the partitions\nmount as restored.");
+}
+
+static uint32_t g_gv_diffs;
+static void gui_vdiff(uint32_t blk, const char *name) { (void)blk; (void)name; g_gv_diffs++; }
+
+static void gui_verify_backup(void)
+{
+    static char path[256], msg[200];
+    BkHeader hd;
+    uint32_t nd = 0, fd[4];
+    int r, idx = -1, i, p = 0;
+    if (!gui_pick_file("Verify which backup?", "RAM:", path, sizeof path)) return;
+    if (ops_peek_kind(path, &hd) != 0) { gui_msg("Verify backup", "That file isn't an HDPart backup."); return; }
+    if (hd.kind == BK_TABLE) {
+        g_gv_diffs = 0;
+        r = ops_verify_table(g_cur_driver, g_cur_unit, path, gui_vdiff);
+        if (r == OB_DIFFERS) {
+            s_cat(msg, &p, "The partition table on the disk differs from\nthe backup in ");
+            p += u2s(msg + p, g_gv_diffs); s_cat(msg, &p, " blocks."); msg[p] = 0;
+            gui_msg("Verify backup", msg);
+        } else bk_result("Verify backup", r, "The partition table matches the backup.");
+        return;
+    }
+    if (g_dirty) { gui_msg("Verify backup", "Save the partition table first, then verify."); return; }
+    for (i = 0; i < g_model.num_parts; i++)
+        if (str_eq_nocase(g_model.parts[i].name, hd.part_name)) { idx = i; break; }
+    if (idx < 0) {
+        if (g_sel_part < 0 || g_sel_part >= g_model.num_parts) {
+            gui_msg("Verify backup", "No partition on this disk has the backup's name.\nSelect one to compare it with."); return;
+        }
+        s_cat(msg, &p, "No partition here is called "); s_cat(msg, &p, hd.part_name);
+        s_cat(msg, &p, ".\nCompare the backup with "); s_cat(msg, &p, g_model.parts[g_sel_part].name);
+        s_cat(msg, &p, "?"); msg[p] = 0;
+        if (!gui_confirm("Verify backup", msg)) return;
+        idx = g_sel_part;
+    }
+    prog_open("Verify backup", "Comparing...");
+    { OpsProgress pr; pr.progress = prog_cb; pr.ud = 0;
+      r = ops_verify_part(g_cur_driver, g_cur_unit, idx, path, &pr, &nd, fd); }
+    prog_close();
+    if (r == OB_DIFFERS) {
+        p = 0;
+        s_cat(msg, &p, g_model.parts[idx].name); s_cat(msg, &p, " differs from the backup in ");
+        p += u2s(msg + p, nd); s_cat(msg, &p, " blocks."); msg[p] = 0;
+        gui_msg("Verify backup", msg);
+    } else bk_result("Verify backup", r, "The partition matches the backup.");
+}
+
+static void gui_export_mountlist(void)
+{
+    static char path[256];
+    int r;
+    if (g_dirty && !gui_confirm("Export MountList",
+            "You have unsaved changes. The MountList is made\n"
+            "from the table on the disk, without them. Continue?")) return;
+    if (!gui_pick_save("Save the MountList as", "RAM:", "MountList", path, sizeof path)) return;
+    r = ops_mountlist(g_cur_driver, g_cur_unit, -1, path);
+    bk_result("Export MountList", r, "The MountList was written.");
+}
+
+static void gui_backup_part(int index)
+{
+    static char path[256], file[40];
+    int r, p = 0;
+    if (g_dirty) { gui_msg("Back up", "Save the partition table first,\nthen back up."); return; }
+    s_cat(file, &p, g_model.parts[index].name); s_cat(file, &p, ".hdpb"); file[p] = 0;
+    if (!gui_pick_save("Save the partition backup as", "RAM:", file, path, sizeof path)) return;
+    prog_open("Back up", "Copying...");
+    { OpsProgress pr; pr.progress = prog_cb; pr.ud = 0;
+      r = ops_backup_part(g_cur_driver, g_cur_unit, index, path, &pr); }
+    prog_close();
+    bk_result("Back up", r, "The partition was saved.");
+}
+
+static void gui_restore_part(int index)
+{
+    static char path[256], msg[300];
+    BkHeader hd;
+    int r, p = 0;
+    if (g_dirty) { gui_msg("Restore", "Save the partition table first,\nthen restore."); return; }
+    if (!gui_pick_file("Restore which partition backup?", "RAM:", path, sizeof path)) return;
+    if (ops_peek_kind(path, &hd) != 0) { gui_msg("Restore", "That file isn't an HDPart backup."); return; }
+    if (hd.kind != BK_PART) { gui_msg("Restore", "That is a table backup. Use\nDisk > Restore table... for it."); return; }
+    r = ops_restore_part(g_cur_driver, g_cur_unit, index, path, 1, 0);   /* every check, no write */
+    if (r != OB_OK) { bk_result("Restore", r, ""); return; }
+    s_cat(msg, &p, "Overwrite "); s_cat(msg, &p, g_model.parts[index].name);
+    s_cat(msg, &p, " with "); s_cat(msg, &p, hd.part_name);
+    s_cat(msg, &p, " from the backup?\nAll data on it now is lost. If the restore is\n"
+                   "stopped or fails, ");
+    s_cat(msg, &p, g_model.parts[index].name); s_cat(msg, &p, " is left damaged."); msg[p] = 0;
+    if (!gui_confirm("Restore", msg)) return;
+    prog_open("Restore", "Restoring...");
+    { OpsProgress pr; pr.progress = prog_cb; pr.ud = 0;
+      r = ops_restore_part(g_cur_driver, g_cur_unit, index, path, 0, &pr); }
+    prog_close();
+    g_vt_valid = 0;
+    gui_refresh_current();
+    if (r != OB_OK && r != OB_REFUSED) {
+        p = 0;
+        s_cat(msg, &p, r == OB_STOPPED ? "Stopped." : ops_why());
+        s_cat(msg, &p, "\nThe partition may be left damaged: restore it again."); msg[p] = 0;
+        gui_msg("Restore", msg);
+    } else bk_result("Restore", r, "The partition was restored and read back.");
 }
 
 /* Quick partitioning: split the largest free gap into N equal partitions,
@@ -3817,6 +4111,10 @@ int gui_run(void)
                             else if (it == ID_INIT) gui_init_disk();
                             else if (it == ID_FS) gui_filesystems();
                             else if (it == ID_QUICK) gui_quick_setup();
+                            else if (it == ID_BKTABLE) gui_backup_table();
+                            else if (it == ID_RSTABLE) gui_restore_table();
+                            else if (it == ID_VERIFY) gui_verify_backup();
+                            else if (it == ID_MOUNTLIST) gui_export_mountlist();
                         } else if (mn == MN_PART) {
                             if (it == IP_NEW) gui_new();
                             else if (it == IP_EDIT) {
@@ -3833,6 +4131,14 @@ int gui_run(void)
                             else if (it == IP_FORMAT) {
                                 if (g_sel_part >= 0 && g_sel_part < g_model.num_parts)
                                     gui_format(g_sel_part);
+                            }
+                            else if (it == IP_BACKUP) {
+                                if (g_sel_part >= 0 && g_sel_part < g_model.num_parts)
+                                    gui_backup_part(g_sel_part);
+                            }
+                            else if (it == IP_RESTORE) {
+                                if (g_sel_part >= 0 && g_sel_part < g_model.num_parts)
+                                    gui_restore_part(g_sel_part);
                             }
                         }
                         mnum = mi ? mi->NextSelect : MENUNULL;
