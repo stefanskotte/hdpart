@@ -1175,6 +1175,177 @@ static int cmd_quick(const char *rest)
     return gui_quick_cli(mask, a[3] != 0, a[4] != 0);
 }
 
+/* ---- BACKUP, VERIFY, RESTORE, MOUNTLIST ---- */
+static const char T_BACKUP[]    = "PART,DRIVER/K,UNIT/K/N,TO/A/K,QUIET/S";
+static const char T_VERIFY[]    = "PART,DRIVER/K,UNIT/K/N,FROM/A/K,QUIET/S";
+static const char T_RESTORE[]   = "PART,DRIVER/K,UNIT/K/N,FROM/A/K,FORCE/S,TEST/S,QUIET/S";
+static const char T_MOUNTLIST[] = "PART,DRIVER/K,UNIT/K/N,TO/A/K";
+
+/* Dots every 5%, and Ctrl-C stops. */
+static int g_dots;
+static int cli_progress(uint32_t done, uint32_t total, void *ud)
+{
+    int want = total ? (int)((done / (total / 20u + 1u))) : 20;
+    (void)ud;
+    while (g_dots < want && g_dots < 20) { o_s("."); g_dots++; }
+    if (SetSignal(0, SIGBREAKF_CTRL_C) & SIGBREAKF_CTRL_C) return 1;
+    return 0;
+}
+static void dots_end(void) { if (g_dots) o_s("\n"); g_dots = 0; }
+
+/* The disk or partition a backup verb names: PART, else DRIVER and UNIT. */
+static int bk_target(LONG part, LONG drv, LONG unit, const char *tmpl, Target *t)
+{
+    if (part) return resolve((const char *)part, (const char *)drv, opt_unit(unit), t);
+    if (!drv || !unit) {
+        g_mute = 0;
+        o_s("HDPart: name a partition, or a disk with DRIVER= and UNIT=.\n"); o_s(tmpl); o_s("\n");
+        return RC_REFUSED;
+    }
+    scopy(t->driver, (const char *)drv, sizeof(t->driver));
+    t->unit = (uint32_t)*(LONG *)unit;
+    t->index = -1;
+    return 0;
+}
+
+static int ob_fail(int r, int rc_file)
+{
+    g_mute = 0;
+    dots_end();
+    if (r == OB_STOPPED) { o_s("HDPart: stopped.\n"); return RC_FAILED; }
+    o_s("HDPart: "); o_s(ops_why()); o_s("\n");
+    if (r == OB_REFUSED) return RC_REFUSED;
+    if (r == OB_FILE) return rc_file;
+    return RC_FAILED;
+}
+
+static void o_note(void) { if (ops_why()[0]) { o_s(ops_why()); o_s("\n"); } }
+
+static int cmd_backup(const char *rest)
+{
+    LONG a[5] = { 0, 0, 0, 0, 0 };
+    Target t;
+    OpsProgress pr;
+    int rc, r;
+    if (!parse(T_BACKUP, a, rest)) return RC_REFUSED;
+    if ((rc = bk_target(a[0], a[1], a[2], T_BACKUP, &t)) != 0) { parse_done(); return rc; }
+    g_quiet = a[4] != 0; g_mute = g_quiet; g_dots = 0;
+    pr.progress = cli_progress; pr.ud = 0;
+    if (t.index < 0) {
+        r = ops_backup_table(t.driver, t.unit, (const char *)a[3]);
+        if (r == OB_OK) { o_s("Saved the partition table of "); o_disk(t.driver, t.unit); o_s(" to "); o_s((const char *)a[3]); o_s(".\n"); }
+    } else {
+        o_s("Backing up "); o_s(t.part.name); o_s(" ");
+        r = ops_backup_part(t.driver, t.unit, t.index, (const char *)a[3], &pr);
+        if (r == OB_OK) { dots_end(); o_s("Saved "); o_s(t.part.name); o_s(" to "); o_s((const char *)a[3]); o_s(".\n"); }
+    }
+    rc = r == OB_OK ? RC_SAME : ob_fail(r, RC_FAILED);
+    parse_done();
+    return rc;
+}
+
+static uint32_t g_vdiffs;
+static void vdiff(uint32_t blk, const char *name)
+{
+    if (g_vdiffs++ < 16) { o_s("  block "); o_u(blk); o_s(" differs ("); o_s(name); o_s(" in the backup)\n"); }
+}
+
+static int cmd_verify(const char *rest)
+{
+    LONG a[5] = { 0, 0, 0, 0, 0 };
+    Target t;
+    OpsProgress pr;
+    BkHeader hd;
+    uint32_t nd = 0, fd[4];
+    int rc, r, i;
+    if (!parse(T_VERIFY, a, rest)) return RC_REFUSED;
+    if (ops_peek_kind((const char *)a[3], &hd) != 0) { parse_done(); return refuse("that file isn't an HDPart backup, or it can't be read.", 0, 0); }
+    if (hd.kind == BK_PART && !a[0]) { parse_done(); return refuse("that is a partition backup: name the partition to compare it with.", 0, 0); }
+    if (hd.kind == BK_TABLE && a[0]) { parse_done(); return refuse("that is a table backup: name the disk with DRIVER= and UNIT=, not a partition.", 0, 0); }
+    if ((rc = bk_target(a[0], a[1], a[2], T_VERIFY, &t)) != 0) { parse_done(); return rc; }
+    g_quiet = a[4] != 0; g_mute = g_quiet; g_dots = 0; g_vdiffs = 0;
+    pr.progress = cli_progress; pr.ud = 0;
+    if (t.index < 0) {
+        r = ops_verify_table(t.driver, t.unit, (const char *)a[3], vdiff);
+        if (r == OB_DIFFERS) { g_mute = 0; o_s("The partition table of "); o_disk(t.driver, t.unit); o_s(" differs from the backup ("); o_u(g_vdiffs); o_s(" blocks).\n"); }
+    } else {
+        o_s("Comparing "); o_s(t.part.name); o_s(" ");
+        r = ops_verify_part(t.driver, t.unit, t.index, (const char *)a[3], &pr, &nd, fd);
+        dots_end();
+        if (r == OB_DIFFERS) {
+            g_mute = 0;
+            o_s(t.part.name); o_s(" differs from the backup in "); o_u(nd); o_s(" blocks, first at");
+            for (i = 0; i < 4 && i < (int)nd; i++) { o_s(" "); o_u(fd[i]); }
+            o_s(" (counted from the partition's start).\n");
+        }
+    }
+    if (r == OB_OK) { o_s("It matches the backup.\n"); rc = RC_SAME; }
+    else if (r == OB_DIFFERS) rc = RC_WRITTEN;
+    else rc = ob_fail(r, RC_REFUSED);
+    parse_done();
+    return rc;
+}
+
+static int cmd_restore(const char *rest)
+{
+    LONG a[7] = { 0, 0, 0, 0, 0, 0, 0 };
+    Target t;
+    OpsProgress pr;
+    BkHeader hd;
+    int rc, r, i, test;
+    if (!parse(T_RESTORE, a, rest)) return RC_REFUSED;
+    if (ops_peek_kind((const char *)a[3], &hd) != 0) { parse_done(); return refuse("that file isn't an HDPart backup, or it can't be read.", 0, 0); }
+    if (hd.kind == BK_PART && !a[0]) { parse_done(); return refuse("that is a partition backup: name the partition to restore it onto.", 0, 0); }
+    if (hd.kind == BK_TABLE && a[0]) { parse_done(); return refuse("that is a table backup: name the disk with DRIVER= and UNIT=, not a partition.", 0, 0); }
+    if ((rc = bk_target(a[0], a[1], a[2], T_RESTORE, &t)) != 0) { parse_done(); return rc; }
+    test = a[5] != 0;
+    if (t.index < 0) {
+        rc = not_boot_disk(t.driver, t.unit);
+        if (!rc && read_table(t.driver, t.unit) == RDB_OK)
+            for (i = 0; i < g_m.num_parts && !rc; i++) rc = not_mounted(t.driver, t.unit, &g_m.parts[i], "replaced by a table restore");
+        if (rc) { parse_done(); return rc; }
+    }
+    /* Everything is checked (TEST mode) before anything is said about writing. */
+    r = t.index < 0 ? ops_restore_table(t.driver, t.unit, (const char *)a[3], 1)
+                    : ops_restore_part(t.driver, t.unit, t.index, (const char *)a[3], 1, 0);
+    if (r != OB_OK) { rc = ob_fail(r, RC_REFUSED); parse_done(); return rc; }
+    if (t.index < 0) { o_s("The partition table of "); o_disk(t.driver, t.unit); o_s(" would be replaced by the one in the backup.\n"); }
+    else { o_s(t.part.name); o_s(" would be overwritten with "); o_s(hd.part_name); o_s(" from the backup. All data on it now is lost,\nand if the restore is stopped or fails, the partition is left damaged.\n"); }
+    if (test) { o_s("TEST: nothing was written.\n"); parse_done(); return RC_WRITTEN; }
+    if (!a[4]) { parse_done(); return refuse("add FORCE to restore it.", 0, 0); }
+    g_quiet = a[6] != 0; g_mute = g_quiet; g_dots = 0;
+    pr.progress = cli_progress; pr.ud = 0;
+    if (t.index < 0) {
+        r = ops_restore_table(t.driver, t.unit, (const char *)a[3], 0);
+        if (r == OB_OK) { o_s("Restored. "); o_note(); o_s("Reboot so the partitions mount as restored.\n"); }
+    } else {
+        o_s("Restoring "); o_s(t.part.name); o_s(" ");
+        r = ops_restore_part(t.driver, t.unit, t.index, (const char *)a[3], 0, &pr);
+        if (r == OB_OK) { dots_end(); o_s("Restored "); o_s(t.part.name); o_s(".\n"); o_note(); }
+    }
+    if (r == OB_OK) rc = RC_WRITTEN;
+    else {
+        rc = ob_fail(r, RC_FAILED);
+        if (t.index >= 0 && r != OB_REFUSED) o_s("The partition may be left damaged: restore it again.\n");
+    }
+    parse_done();
+    return rc;
+}
+
+static int cmd_mountlist(const char *rest)
+{
+    LONG a[4] = { 0, 0, 0, 0 };
+    Target t;
+    int rc, r;
+    if (!parse(T_MOUNTLIST, a, rest)) return RC_REFUSED;
+    if ((rc = bk_target(a[0], a[1], a[2], T_MOUNTLIST, &t)) != 0) { parse_done(); return rc; }
+    r = ops_mountlist(t.driver, t.unit, t.index, (const char *)a[3]);
+    if (r == OB_OK) { o_s("Wrote "); o_s((const char *)a[3]); o_s(".\n"); rc = RC_SAME; }
+    else rc = ob_fail(r, RC_FAILED);
+    parse_done();
+    return rc;
+}
+
 /* ---- dispatch ---- */
 static void usage(void)
 {
@@ -1192,7 +1363,11 @@ static void usage(void)
         "  FILESYSTEM LIST|ADD|COPY|REMOVE DRIVER= UNIT= [FILE=] [DOSTYPE=]\n"
         "      [FROMDRIVER=] [FROMUNIT=]\n"
         "  LOADDRIVER <file>   QUICKSETUP [WORK] [GAMES] [DEMOS]\n"
-        "Commands that rewrite the table, FORMAT and QUICKSETUP need FORCE to write;\n"
+        "  BACKUP [<part>] [DRIVER= UNIT=] TO=<file>   a partition, or the disk's table\n"
+        "  VERIFY [<part>] [DRIVER= UNIT=] FROM=<file>   0 matches, 5 differs\n"
+        "  RESTORE [<part>] [DRIVER= UNIT=] FROM=<file>\n"
+        "  MOUNTLIST [<part>] [DRIVER= UNIT=] TO=<file>\n"
+        "Commands that rewrite the table, FORMAT, RESTORE and QUICKSETUP need FORCE;\n"
         "TEST shows what would happen. Add ? after a command for its template.\n"
         "Return codes: 0 nothing changed, 5 written (with TEST: would be),\n"
         "10 refused (nothing written), 20 a write failed.\n");
@@ -1237,6 +1412,10 @@ int cli_main(const char *args)
     else if (word_is(w, n, "FILESYSTEM")) tmpl = T_FS;
     else if (word_is(w, n, "LOADDRIVER")) tmpl = T_LOADDRIVER;
     else if (word_is(w, n, "QUICKSETUP")) tmpl = T_QUICK;
+    else if (word_is(w, n, "BACKUP")) tmpl = T_BACKUP;
+    else if (word_is(w, n, "VERIFY")) tmpl = T_VERIFY;
+    else if (word_is(w, n, "RESTORE")) tmpl = T_RESTORE;
+    else if (word_is(w, n, "MOUNTLIST")) tmpl = T_MOUNTLIST;
     else if (word_is(w, n, "?") || word_is(w, n, "HELP")) { usage(); return RC_SAME; }
     else { usage(); return RC_REFUSED; }
 
@@ -1254,7 +1433,11 @@ int cli_main(const char *args)
     else if (tmpl == T_FORMAT) rc = cmd_format(rest);
     else if (tmpl == T_FS) rc = cmd_filesystem(rest);
     else if (tmpl == T_LOADDRIVER) rc = cmd_loaddriver(rest);
-    else rc = cmd_quick(rest);
+    else if (tmpl == T_QUICK) rc = cmd_quick(rest);
+    else if (tmpl == T_BACKUP) rc = cmd_backup(rest);
+    else if (tmpl == T_VERIFY) rc = cmd_verify(rest);
+    else if (tmpl == T_RESTORE) rc = cmd_restore(rest);
+    else rc = cmd_mountlist(rest);
     rdb_model_free(&g_m);
     return rc;
 }
