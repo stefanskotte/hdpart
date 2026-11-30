@@ -22,3 +22,5 @@ cc -std=c99 -Wall -Wextra -g -o /tmp/hdpart_presets tests/test_presets.c src/pre
 /tmp/hdpart_presets
 cc -std=c99 -Wall -Wextra -g -o /tmp/hdpart_cli tests/test_cli.c src/cliutil.c
 /tmp/hdpart_cli
+cc -std=c99 -Wall -Wextra -g -o /tmp/hdpart_backup tests/test_backup.c src/backup.c src/rdb.c src/quick.c
+/tmp/hdpart_backup
