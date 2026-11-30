@@ -29,6 +29,12 @@ int format_build_envec(const RdbModel *m, int part_index, uint32_t env[FMT_ENV_L
    colon). Returns FmtResult. */
 FmtResult format_partition(const char *driver, uint32_t unit,
                            const RdbModel *m, int part_index, const char *volname);
+
+/* OS: mount an unmounted partition live under its real name, the way
+   format_partition mounts a fresh one, without formatting it. FMT_ERR_ADDNODE
+   when a DOS device of that name already exists. */
+FmtResult format_mount_partition(const char *driver, uint32_t unit,
+                                 const RdbModel *m, int part_index);
 #endif
 
 #endif /* HDPART_FORMAT_H */

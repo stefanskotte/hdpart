@@ -79,6 +79,12 @@ DevLiveness safety_classify(const char *driver, uint32_t unit,
 int safety_partition_mounted(const char *driver, uint32_t unit,
                              uint32_t low_cyl, uint32_t high_cyl, char out_name[8]);
 
+/* OS: the boot volume's handler port (the SYS assign's lock), or 0 if unknown. */
+void *safety_boot_port(void);
+/* OS: the handler port of the DOS device `name` (no colon), or 0 when there is
+   no such device or its handler has not started. */
+void *safety_device_port(const char *name);
+
 /* OS: the live DOS devices backed by a block device, for the command line.
    *out points at a static list valid until the next call. Returns the count. */
 int safety_live_list(const MountedPart **out);

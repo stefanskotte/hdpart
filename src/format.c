@@ -325,6 +325,115 @@ static int bind_handler(struct DeviceNode *dn, ULONG dos_type,
     return 0;
 }
 
+/* Mount partition part_index persistently under its real name (no DOS node of
+   that name may exist yet) and wait for its handler to come up. On FMT_OK, *portp
+   is the handler's port and colon holds "<name>:". */
+static FmtResult mount_fresh(const char *driver, uint32_t unit, const RdbModel *m,
+                             int part_index, const uint32_t *env,
+                             struct MsgPort **portp, char *colon)
+{
+    struct Library *ExpansionBase;
+    const RdbPartition *p = &m->parts[part_index];
+    struct DeviceNode *dnp;
+    static ULONG ppp[4 + FMT_ENV_LONGS];
+    static char  rdriver[40];
+    BPTR seg;
+    FsHandlerFields hf;
+    const RdbFileSys *efs;
+    int z;
+
+    /* Resolve a seglist: an already-loaded handler in filesystem.resource,
+       else our embedded FSHD/LSEG (which we then register). */
+    memset(&hf, 0, sizeof hf);
+    seg = fsres_find_seglist((uint32_t)p->dos_type);
+    if (!seg) {
+        efs = fsres_find_embedded(m, (uint32_t)p->dos_type);
+        if (efs) {
+            fsres_resolve_fields(efs, &hf);
+            seg = embedded_loadseg(efs->seg_data, efs->seg_len);
+            if (seg) fsres_register(&hf, seg);   /* best-effort */
+        }
+    } else {
+        /* Use sane defaults for node params when reusing a resource seglist. */
+        hf.dn_stack = 4096; hf.dn_pri = 10; hf.dn_globalvec = 0xFFFFFFFFu;
+    }
+
+    /* Must be named ExpansionBase: the MakeDosNode/AddDosNode inlines use that
+       identifier, whatever other variable the library was opened into. */
+    ExpansionBase = OpenLibrary((STRPTR)"expansion.library", 37);
+    if (!ExpansionBase) return FMT_ERR_MAKENODE;
+
+    for (z = 0; z < 39 && driver[z]; z++) rdriver[z] = driver[z];
+    rdriver[z] = 0;
+    ppp[0] = (ULONG)p->name;            /* REAL partition name, e.g. "DH5" */
+    ppp[1] = (ULONG)rdriver;
+    ppp[2] = (ULONG)unit;
+    ppp[3] = 0;
+    for (z = 0; z < FMT_ENV_LONGS; z++) ppp[4 + z] = env[z];
+
+    dnp = (struct DeviceNode *)MakeDosNode((APTR)ppp);
+    if (!dnp) { CloseLibrary(ExpansionBase); return FMT_ERR_MAKENODE; }
+
+    if (seg) {
+        dnp->dn_SegList   = seg;
+        dnp->dn_GlobalVec = (BPTR)(ULONG)hf.dn_globalvec;
+        dnp->dn_StackSize = hf.dn_stack ? hf.dn_stack : 4096;
+        dnp->dn_Priority  = hf.dn_pri;
+    } else if (!bind_handler(dnp, (ULONG)p->dos_type, m)) {
+        /* No resource entry, no embedded image, no live-mount clone. */
+        CloseLibrary(ExpansionBase);
+        return FMT_ERR_NO_HANDLER;
+    }
+
+    if (!AddDosNode(0, ADNF_STARTPROC, dnp)) {
+        CloseLibrary(ExpansionBase);
+        return FMT_ERR_ADDNODE;
+    }
+    CloseLibrary(ExpansionBase);              /* node now owned by DOS, persists */
+
+    /* Build "<name>:" and format via the live device proc. Use DeviceProc
+       (already used in this file; returns/starts the handler port for the
+       just-added node) — do NOT mix with GetDeviceProc. NO RemDosEntry: the
+       device stays mounted for the session. */
+    { int c; for (c = 0; c < RDB_NAME_LEN - 1 && p->name[c]; c++) colon[c] = p->name[c];
+      colon[c++] = ':'; colon[c] = 0; }
+    {
+        struct MsgPort *port = 0;
+        int tries;
+        /* STARTPROC race (field report 2026-06-25, crashes on real HW; never
+           exercised in FS-UAE because it auto-mounts every partition, so this
+           fresh path only runs on bare hardware): AddDosNode(ADNF_STARTPROC)
+           launches the handler ASYNCHRONOUSLY.  Poking it with Inhibit /
+           ACTION_FORMAT before it has filled in its dol_Task port and reached
+           its packet loop — while it is still opening the device and scanning
+           the disk — wedges the machine.  Let it come up first: settle, then
+           poll DeviceProc until the port appears, then a final brief settle so
+           the handler is in its loop before we send packets.  The leading
+           Delay also makes DeviceProc return the already-set port rather than
+           racing to start a second process. */
+        Delay(25);                              /* ~0.5s: let the handler init */
+        for (tries = 0; tries < 40 && !port; tries++) {
+            port = DeviceProc((STRPTR)colon);
+            if (!port) Delay(5);                /* up to ~4s more, 0.1s steps */
+        }
+        if (!port) return FMT_ERR_FORMAT;
+        Delay(5);                               /* settle before first packet */
+        *portp = port;
+    }
+    return FMT_OK;
+}
+
+FmtResult format_mount_partition(const char *driver, uint32_t unit,
+                                 const RdbModel *m, int part_index)
+{
+    uint32_t env[FMT_ENV_LONGS];
+    static char colon[RDB_NAME_LEN + 2];
+    struct MsgPort *port;
+    if (format_build_envec(m, part_index, env) != 0) return FMT_ERR_RANGE;
+    if (fsres_dosnode_exists(m->parts[part_index].name)) return FMT_ERR_ADDNODE;
+    return mount_fresh(driver, unit, m, part_index, env, &port, colon);
+}
+
 FmtResult format_partition(const char *driver, uint32_t unit,
                            const RdbModel *m, int part_index, const char *volname)
 {
@@ -421,99 +530,16 @@ FmtResult format_partition(const char *driver, uint32_t unit,
        filesystem.resource lookup/register -> MakeDosNode(real name) ->
        AddDosNode(STARTPROC, persist) -> GetDeviceProc -> ACTION_FORMAT. */
     if (!fsres_dosnode_exists(p->name)) {
-        struct DeviceNode *dnp;
-        static ULONG ppp[4 + FMT_ENV_LONGS];
-        static char  rdriver[40];
-        static char  rcolon[RDB_NAME_LEN + 2];
-        BPTR seg;
-        FsHandlerFields hf;
-        const RdbFileSys *efs;
-        int z;
-
-        /* Resolve a seglist: an already-loaded handler in filesystem.resource,
-           else our embedded FSHD/LSEG (which we then register). */
-        memset(&hf, 0, sizeof hf);
-        seg = fsres_find_seglist((uint32_t)p->dos_type);
-        if (!seg) {
-            efs = fsres_find_embedded(m, (uint32_t)p->dos_type);
-            if (efs) {
-                fsres_resolve_fields(efs, &hf);
-                seg = embedded_loadseg(efs->seg_data, efs->seg_len);
-                if (seg) fsres_register(&hf, seg);   /* best-effort */
-            }
-        } else {
-            /* Use sane defaults for node params when reusing a resource seglist. */
-            hf.dn_stack = 4096; hf.dn_pri = 10; hf.dn_globalvec = 0xFFFFFFFFu;
-        }
-
-        /* Must be named ExpansionBase: the MakeDosNode/AddDosNode inlines use that
-           identifier, whatever other variable the library was opened into. */
-        ExpansionBase = OpenLibrary((STRPTR)"expansion.library", 37);
-        if (!ExpansionBase) return FMT_ERR_MAKENODE;
-
-        for (z = 0; z < 39 && driver[z]; z++) rdriver[z] = driver[z];
-        rdriver[z] = 0;
-        ppp[0] = (ULONG)p->name;            /* REAL partition name, e.g. "DH5" */
-        ppp[1] = (ULONG)rdriver;
-        ppp[2] = (ULONG)unit;
-        ppp[3] = 0;
-        for (z = 0; z < FMT_ENV_LONGS; z++) ppp[4 + z] = env[z];
-
-        dnp = (struct DeviceNode *)MakeDosNode((APTR)ppp);
-        if (!dnp) { CloseLibrary(ExpansionBase); return FMT_ERR_MAKENODE; }
-
-        if (seg) {
-            dnp->dn_SegList   = seg;
-            dnp->dn_GlobalVec = (BPTR)(ULONG)hf.dn_globalvec;
-            dnp->dn_StackSize = hf.dn_stack ? hf.dn_stack : 4096;
-            dnp->dn_Priority  = hf.dn_pri;
-        } else if (!bind_handler(dnp, (ULONG)p->dos_type, m)) {
-            /* No resource entry, no embedded image, no live-mount clone. */
-            CloseLibrary(ExpansionBase);
-            return FMT_ERR_NO_HANDLER;
-        }
-
-        if (!AddDosNode(0, ADNF_STARTPROC, dnp)) {
-            CloseLibrary(ExpansionBase);
-            return FMT_ERR_ADDNODE;
-        }
-        CloseLibrary(ExpansionBase);              /* node now owned by DOS, persists */
-
-        /* Build "<name>:" and format via the live device proc. Use DeviceProc
-           (already used in this file; returns/starts the handler port for the
-           just-added node) — do NOT mix with GetDeviceProc. NO RemDosEntry: the
-           device stays mounted for the session. */
-        { int c; for (c = 0; c < RDB_NAME_LEN - 1 && p->name[c]; c++) rcolon[c] = p->name[c];
-          rcolon[c++] = ':'; rcolon[c] = 0; }
-        {
-            struct MsgPort *port = 0;
-            BPTR vb; LONG ok;
-            int tries;
-            /* STARTPROC race (field report 2026-06-25, crashes on real HW; never
-               exercised in FS-UAE because it auto-mounts every partition, so this
-               fresh path only runs on bare hardware): AddDosNode(ADNF_STARTPROC)
-               launches the handler ASYNCHRONOUSLY.  Poking it with Inhibit /
-               ACTION_FORMAT before it has filled in its dol_Task port and reached
-               its packet loop — while it is still opening the device and scanning
-               the disk — wedges the machine.  Let it come up first: settle, then
-               poll DeviceProc until the port appears, then a final brief settle so
-               the handler is in its loop before we send packets.  The leading
-               Delay also makes DeviceProc return the already-set port rather than
-               racing to start a second process. */
-            Delay(25);                              /* ~0.5s: let the handler init */
-            for (tries = 0; tries < 40 && !port; tries++) {
-                port = DeviceProc((STRPTR)rcolon);
-                if (!port) Delay(5);                /* up to ~4s more, 0.1s steps */
-            }
-            if (!port) return FMT_ERR_FORMAT;
-            Delay(5);                               /* settle before first packet */
-            Inhibit((STRPTR)rcolon, DOSTRUE);
-            vb = cstr_to_bstr(volname && volname[0] ? volname : p->name, volbstr);
-            ok = DoPkt(port, ACTION_FORMAT, (LONG)vb, (LONG)p->dos_type, 0L, 0L, 0L);
-            Inhibit((STRPTR)rcolon, DOSFALSE);
-            if (!ok) return FMT_ERR_FORMAT;
-        }
-        return FMT_OK;
+        static char rcolon[RDB_NAME_LEN + 2];
+        struct MsgPort *port = 0;
+        BPTR vb; LONG ok;
+        FmtResult fr = mount_fresh(driver, unit, m, part_index, env, &port, rcolon);
+        if (fr != FMT_OK) return fr;
+        Inhibit((STRPTR)rcolon, DOSTRUE);
+        vb = cstr_to_bstr(volname && volname[0] ? volname : p->name, volbstr);
+        ok = DoPkt(port, ACTION_FORMAT, (LONG)vb, (LONG)p->dos_type, 0L, 0L, 0L);
+        Inhibit((STRPTR)rcolon, DOSFALSE);
+        return ok ? FMT_OK : FMT_ERR_FORMAT;
     }
 
     /* Copy driver into a stable static buffer for MakeDosNode parmPacket. */

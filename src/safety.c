@@ -145,19 +145,10 @@ static void dev_dosname(struct DosList *dl, char *out)
     out[len] = 0;
 }
 
-DevLiveness safety_classify(const char *driver, uint32_t unit,
-                            char out_names[][8], int max_names, int *n_names)
+void *safety_boot_port(void)
 {
-    static MountEntry mounts[32];           /* static: keep off the 4KB stack */
-    int n_mounts = 0;
-    int boot_known = 0;
-    char boot_driver[40]; uint32_t boot_unit = 0;
     struct MsgPort *boot_port = 0;
     struct DevProc *dp;
-    struct DosList *dl;
-
-    boot_driver[0] = 0;
-
     /* Resolve the boot device's handler port from the SYS assign itself. Not by the
        name "SYS:": DOS matches a volume called Sys as readily as the assign, and then a
        disk holding such a volume would pass for the boot disk, and the real one not. */
@@ -173,6 +164,33 @@ DevLiveness safety_classify(const char *driver, uint32_t unit,
         dp = GetDeviceProc((STRPTR)"SYS:", 0);
         if (dp) { boot_port = dp->dvp_Port; FreeDeviceProc(dp); }
     }
+    return boot_port;
+}
+
+void *safety_device_port(const char *name)
+{
+    struct DosList *e;
+    void *port = 0;
+    e = LockDosList(LDF_DEVICES | LDF_READ);
+    e = FindDosEntry(e, (STRPTR)name, LDF_DEVICES);
+    if (e) port = e->dol_Task;
+    UnLockDosList(LDF_DEVICES | LDF_READ);
+    return port;
+}
+
+DevLiveness safety_classify(const char *driver, uint32_t unit,
+                            char out_names[][8], int max_names, int *n_names)
+{
+    static MountEntry mounts[32];           /* static: keep off the 4KB stack */
+    int n_mounts = 0;
+    int boot_known = 0;
+    char boot_driver[40]; uint32_t boot_unit = 0;
+    struct MsgPort *boot_port = 0;
+    struct DosList *dl;
+
+    boot_driver[0] = 0;
+
+    boot_port = (struct MsgPort *)safety_boot_port();
 
     /* Walk the DOS device list: collect mounts + identify the boot device. */
     dl = LockDosList(LDF_DEVICES | LDF_READ);

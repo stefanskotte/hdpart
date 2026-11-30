@@ -28,6 +28,11 @@ int dev_geometry(DeviceHandle *h, DeviceInfo *out);
 
 /* Read/write one 512-byte block. Returns 0 on success, else io_Error. */
 int dev_read_block (DeviceHandle *h, ULONG block, UBYTE *buf512);
+/* Read/write count 512-byte blocks in one request (buf holds count*512 bytes).
+   0 on success, else io_Error; IOERR_BADLENGTH past 4 GB, for a sector size other
+   than 512, or when the driver moved fewer bytes than asked. */
+int dev_read_blocks (DeviceHandle *h, ULONG block, ULONG count, UBYTE *buf);
+int dev_write_blocks(DeviceHandle *h, ULONG block, ULONG count, UBYTE *buf);
 /* Ask the driver to write out anything it holds. 0 if done, or if it holds nothing. */
 int dev_update(DeviceHandle *h);
 int dev_write_block(DeviceHandle *h, ULONG block, UBYTE *buf512);

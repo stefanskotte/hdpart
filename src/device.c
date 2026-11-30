@@ -164,6 +164,32 @@ static int dev_rw(DeviceHandle *h, ULONG block, UBYTE *buf, UWORD cmd)
     return (int)DoIO((struct IORequest *)h->req);
 }
 
+/* count blocks at once. The byte offset is 32-bit, so nothing past 4 GB. */
+static int dev_rw_n(DeviceHandle *h, ULONG block, ULONG count, UBYTE *buf, UWORD cmd)
+{
+    if (h->block_bytes == 0) h->block_bytes = 512;
+    if (h->block_bytes != 512) return IOERR_BADLENGTH;
+    if (count == 0 || count > 0x00800000UL || block >= 0x00800000UL ||
+        count > 0x00800000UL - block) return IOERR_BADLENGTH;
+    h->req->iotd_Req.io_Command = cmd;
+    h->req->iotd_Req.io_Data    = buf;
+    h->req->iotd_Req.io_Length  = count * 512UL;
+    h->req->iotd_Req.io_Offset  = block * 512UL;
+    h->req->iotd_Req.io_Actual  = 0;
+    if (DoIO((struct IORequest *)h->req)) return (int)h->req->iotd_Req.io_Error;
+    return h->req->iotd_Req.io_Actual == count * 512UL ? 0 : IOERR_BADLENGTH;
+}
+
+int dev_read_blocks(DeviceHandle *h, ULONG block, ULONG count, UBYTE *buf)
+{
+    return dev_rw_n(h, block, count, buf, CMD_READ);
+}
+
+int dev_write_blocks(DeviceHandle *h, ULONG block, ULONG count, UBYTE *buf)
+{
+    return dev_rw_n(h, block, count, buf, CMD_WRITE);
+}
+
 int dev_read_block(DeviceHandle *h, ULONG block, UBYTE *buf512)
 {
     return dev_rw(h, block, buf512, CMD_READ);
