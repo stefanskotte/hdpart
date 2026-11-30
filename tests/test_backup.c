@@ -215,9 +215,26 @@ static void test_mask_ok(void)
     CHECK(!bk_mask_ok(0x00200002u, 1024u, 0xFFFFFFFCu));
 }
 
+static void test_strictest(void)
+{
+    RdbModel m;
+    uint32_t maxt, mask, mem;
+    memset(&m, 0, sizeof m);
+    bk_strictest(&m, &maxt, &mask, &mem);                  /* no partitions: conservative */
+    CHECK(maxt == 0xFE00u && mask == 0x00FFFFFEu && mem == 0);
+    m.num_parts = 2;
+    m.parts[0].maxtransfer = 0x1FE00u; m.parts[0].mask = 0x7FFFFFFEu; m.parts[0].bufmemtype = 0;
+    m.parts[1].maxtransfer = 0xFE00u;  m.parts[1].mask = 0x00FFFFFEu; m.parts[1].bufmemtype = 3;
+    bk_strictest(&m, &maxt, &mask, &mem);
+    CHECK(maxt == 0xFE00u);                                 /* the smallest */
+    CHECK(mask == 0x00FFFFFEu);                             /* every Mask at once */
+    CHECK(mem == 3u);                                       /* any partition's memory needs */
+}
+
 int main(void)
 {
     test_mask_ok();
+    test_strictest();
     test_header_roundtrip();
     test_header_corrupt();
     test_sum();

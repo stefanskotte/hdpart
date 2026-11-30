@@ -52,6 +52,11 @@ int bk_part_limits(uint32_t first_block, uint32_t blocks);
    be aligned as the Mask's low bits say, and the whole buffer below its top. */
 int bk_mask_ok(uint32_t addr, uint32_t bytes, uint32_t mask);
 
+/* For copying the table area: the smallest MaxTransfer, the Mask every partition
+   allows, and the BufMemType bits any partition asks for. No partitions: 0xFE00,
+   0x00FFFFFE (Zorro II DMA) and 0. */
+void bk_strictest(const RdbModel *m, uint32_t *maxtransfer, uint32_t *mask, uint32_t *memtype);
+
 /* Name a table block for a verify report: "RDSK", "PART DH0", "FSHD", "LSEG", "BADB" or "other". */
 void bk_block_name(const uint8_t blk[512], char out[40]);
 

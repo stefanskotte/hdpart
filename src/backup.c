@@ -236,3 +236,16 @@ int bk_mask_ok(uint32_t addr, uint32_t bytes, uint32_t mask)
     if (last < addr) return 0;              /* wraps */
     return (addr & align) == 0 && (addr & ~top) == 0 && (last & ~top) == 0;
 }
+
+void bk_strictest(const RdbModel *m, uint32_t *maxtransfer, uint32_t *mask, uint32_t *memtype)
+{
+    int i;
+    if (m->num_parts <= 0) { *maxtransfer = 0xFE00u; *mask = 0x00FFFFFEu; *memtype = 0; return; }
+    *maxtransfer = 0xFFFFFFFFu; *mask = 0xFFFFFFFFu; *memtype = 0;
+    for (i = 0; i < m->num_parts; i++) {
+        const RdbPartition *p = &m->parts[i];
+        if (p->maxtransfer < *maxtransfer) *maxtransfer = p->maxtransfer;
+        *mask &= p->mask;
+        *memtype |= p->bufmemtype;
+    }
+}

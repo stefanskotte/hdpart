@@ -1783,6 +1783,18 @@ static int str_eq_nocase(const char *a, const char *b)
     }
 }
 
+/* A file already at path: replacing it is the user's call. */
+static int gui_replace_ok(const char *title, const char *path)
+{
+    static char g_rpmsg[300];
+    BPTR l = Lock((STRPTR)path, SHARED_LOCK);
+    int p = 0;
+    if (!l) return 1;
+    UnLock(l);
+    s_cat(g_rpmsg, &p, path); s_cat(g_rpmsg, &p, "\nalready exists. Replace it?"); g_rpmsg[p] = 0;
+    return gui_confirm(title, g_rpmsg);
+}
+
 /* Pick a file to write: an ASL save requester when asl.library is there (V37 takes
    FILF_SAVE through ASL_FuncFlags, V38+ ASLFR_DoSaveMode), else the typed path. */
 static int gui_pick_save(const char *title, const char *drawer, const char *file, char *out, int outsz)
@@ -1793,7 +1805,7 @@ static int gui_pick_save(const char *title, const char *drawer, const char *file
         static char init[80];
         int p = 0;
         s_cat(init, &p, drawer); s_cat(init, &p, file); init[p] = 0;
-        return gui_path_dialog(title, init, out, outsz);
+        return gui_path_dialog(title, init, out, outsz) && gui_replace_ok(title, out);
     }
     fr = (struct FileRequester *)AllocAslRequestTags(ASL_FileRequest,
             ASLFR_TitleText,     (ULONG)title,
@@ -1816,7 +1828,7 @@ static int gui_pick_save(const char *title, const char *drawer, const char *file
         ok = out[0] != 0 && fr->fr_File && fr->fr_File[0];
     }
     FreeAslRequest(fr);
-    return ok;
+    return ok && gui_replace_ok(title, out);
 }
 
 /* A small progress window with a Stop button, for the partition copies. */
@@ -1896,15 +1908,15 @@ static void prog_close(void)
 /* The result of an ops_* call, as a message. */
 static void bk_result(const char *title, int r, const char *okmsg)
 {
-    static char msg[320];
+    static char g_bkmsg[320];
     int p = 0;
     if (r == OB_OK) {
-        s_cat(msg, &p, okmsg);
-        if (ops_why()[0]) { s_cat(msg, &p, "\n"); s_cat(msg, &p, ops_why()); }
-    } else if (r == OB_STOPPED) s_cat(msg, &p, "Stopped.");
-    else s_cat(msg, &p, ops_why()[0] ? ops_why() : "It didn't work.");
-    msg[p] = 0;
-    gui_msg(title, msg);
+        s_cat(g_bkmsg, &p, okmsg);
+        if (ops_why()[0]) { s_cat(g_bkmsg, &p, "\n"); s_cat(g_bkmsg, &p, ops_why()); }
+    } else if (r == OB_STOPPED) s_cat(g_bkmsg, &p, "Stopped.");
+    else s_cat(g_bkmsg, &p, ops_why()[0] ? ops_why() : "It didn't work.");
+    g_bkmsg[p] = 0;
+    gui_msg(title, g_bkmsg);
 }
 
 static void gui_backup_table(void)
@@ -1950,7 +1962,7 @@ static void gui_vdiff(uint32_t blk, const char *name) { (void)blk; (void)name; g
 
 static void gui_verify_backup(void)
 {
-    static char path[256], msg[200];
+    static char path[256], g_vfmsg[200];
     BkHeader hd;
     uint32_t nd = 0, fd[4];
     int r, idx = -1, i, p = 0;
@@ -1960,9 +1972,9 @@ static void gui_verify_backup(void)
         g_gv_diffs = 0;
         r = ops_verify_table(g_cur_driver, g_cur_unit, path, gui_vdiff);
         if (r == OB_DIFFERS) {
-            s_cat(msg, &p, "The partition table on the disk differs from\nthe backup in ");
-            p += u2s(msg + p, g_gv_diffs); s_cat(msg, &p, " blocks."); msg[p] = 0;
-            gui_msg("Verify backup", msg);
+            s_cat(g_vfmsg, &p, "The partition table on the disk differs from\nthe backup in ");
+            p += u2s(g_vfmsg + p, g_gv_diffs); s_cat(g_vfmsg, &p, " blocks."); g_vfmsg[p] = 0;
+            gui_msg("Verify backup", g_vfmsg);
         } else bk_result("Verify backup", r, "The partition table matches the backup.");
         return;
     }
@@ -1973,10 +1985,10 @@ static void gui_verify_backup(void)
         if (g_sel_part < 0 || g_sel_part >= g_model.num_parts) {
             gui_msg("Verify backup", "No partition on this disk has the backup's name.\nSelect one to compare it with."); return;
         }
-        s_cat(msg, &p, "No partition here is called "); s_cat(msg, &p, hd.part_name);
-        s_cat(msg, &p, ".\nCompare the backup with "); s_cat(msg, &p, g_model.parts[g_sel_part].name);
-        s_cat(msg, &p, "?"); msg[p] = 0;
-        if (!gui_confirm("Verify backup", msg)) return;
+        s_cat(g_vfmsg, &p, "No partition here is called "); s_cat(g_vfmsg, &p, hd.part_name);
+        s_cat(g_vfmsg, &p, ".\nCompare the backup with "); s_cat(g_vfmsg, &p, g_model.parts[g_sel_part].name);
+        s_cat(g_vfmsg, &p, "?"); g_vfmsg[p] = 0;
+        if (!gui_confirm("Verify backup", g_vfmsg)) return;
         idx = g_sel_part;
     }
     prog_open("Verify backup", "Comparing...");
@@ -1985,9 +1997,9 @@ static void gui_verify_backup(void)
     prog_close();
     if (r == OB_DIFFERS) {
         p = 0;
-        s_cat(msg, &p, g_model.parts[idx].name); s_cat(msg, &p, " differs from the backup in ");
-        p += u2s(msg + p, nd); s_cat(msg, &p, " blocks."); msg[p] = 0;
-        gui_msg("Verify backup", msg);
+        s_cat(g_vfmsg, &p, g_model.parts[idx].name); s_cat(g_vfmsg, &p, " differs from the backup in ");
+        p += u2s(g_vfmsg + p, nd); s_cat(g_vfmsg, &p, " blocks."); g_vfmsg[p] = 0;
+        gui_msg("Verify backup", g_vfmsg);
     } else bk_result("Verify backup", r, "The partition matches the backup.");
 }
 
@@ -2019,7 +2031,7 @@ static void gui_backup_part(int index)
 
 static void gui_restore_part(int index)
 {
-    static char path[256], msg[300];
+    static char path[256], g_rsmsg[300];
     BkHeader hd;
     int r, p = 0;
     if (g_dirty) { gui_msg("Restore", "Save the partition table first,\nthen restore."); return; }
@@ -2028,12 +2040,12 @@ static void gui_restore_part(int index)
     if (hd.kind != BK_PART) { gui_msg("Restore", "That is a table backup. Use\nDisk > Restore table... for it."); return; }
     r = ops_restore_part(g_cur_driver, g_cur_unit, index, path, 1, 0);   /* every check, no write */
     if (r != OB_OK) { bk_result("Restore", r, ""); return; }
-    s_cat(msg, &p, "Overwrite "); s_cat(msg, &p, g_model.parts[index].name);
-    s_cat(msg, &p, " with "); s_cat(msg, &p, hd.part_name);
-    s_cat(msg, &p, " from the backup?\nAll data on it now is lost. If the restore is\n"
+    s_cat(g_rsmsg, &p, "Overwrite "); s_cat(g_rsmsg, &p, g_model.parts[index].name);
+    s_cat(g_rsmsg, &p, " with "); s_cat(g_rsmsg, &p, hd.part_name);
+    s_cat(g_rsmsg, &p, " from the backup?\nAll data on it now is lost. If the restore is\n"
                    "stopped or fails, ");
-    s_cat(msg, &p, g_model.parts[index].name); s_cat(msg, &p, " is left damaged."); msg[p] = 0;
-    if (!gui_confirm("Restore", msg)) return;
+    s_cat(g_rsmsg, &p, g_model.parts[index].name); s_cat(g_rsmsg, &p, " is left damaged."); g_rsmsg[p] = 0;
+    if (!gui_confirm("Restore", g_rsmsg)) return;
     prog_open("Restore", "Restoring...");
     { OpsProgress pr; pr.progress = prog_cb; pr.ud = 0;
       r = ops_restore_part(g_cur_driver, g_cur_unit, index, path, 0, &pr); }
@@ -2042,9 +2054,9 @@ static void gui_restore_part(int index)
     gui_refresh_current();
     if (r != OB_OK && r != OB_REFUSED) {
         p = 0;
-        s_cat(msg, &p, r == OB_STOPPED ? "Stopped." : ops_why());
-        s_cat(msg, &p, "\nThe partition may be left damaged: restore it again."); msg[p] = 0;
-        gui_msg("Restore", msg);
+        s_cat(g_rsmsg, &p, r == OB_STOPPED ? "Stopped." : ops_why());
+        s_cat(g_rsmsg, &p, "\nThe partition may be left damaged: restore it again."); g_rsmsg[p] = 0;
+        gui_msg("Restore", g_rsmsg);
     } else bk_result("Restore", r, "The partition was restored and read back.");
 }
 

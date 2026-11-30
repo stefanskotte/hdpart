@@ -9,7 +9,7 @@
 //             SET, the refusals and BOOTPRI.
 //   reboot:   boots from the card's DH0 and runs BOOTPRI DH0=2 DH1=0 REBOOT, which
 //             changes the disk it booted from. It must reboot exactly once.
-import { copyFileSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync, openSync, writeSync, closeSync, readSync } from 'node:fs';
+import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync, openSync, writeSync, closeSync, readSync } from 'node:fs';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { Emu, sleep } from './emu.mjs';
@@ -125,6 +125,10 @@ class CliSuite {
       console.log(`  FAIL ${name}: ${err.message}`);
       const shot = `${this.dir}/shots/FAIL-${this.results.length}.png`;
       try { await this.e.shot(shot); } catch { /* emulator gone */ }
+      try {                                     // where the guest is stuck
+        const tasks = JSON.parse(await this.e.tool('winuae_tasks'));
+        writeFileSync(`${this.dir}/shots/FAIL-${this.results.length}-tasks.json`, JSON.stringify(tasks, null, 1));
+      } catch { /* emulator gone */ }
       recordFailure(ROOT, { ks: this.key, name: `cli ${this.scenario}: ${name}`, error: err.message, lines: [], shot });
       throw err;
     }
@@ -265,7 +269,7 @@ async function reboot(key, ks) {
       eq((log.match(/Rebooting/g) || []).length, 1, 'reboots');
       eq((log.match(/boot priority already 2/g) || []).length, 1, 'second boot finds nothing to change');
       has(log, 'rc 0', 'second boot return code');
-      eq((log.match(/you booted from/g) || []).length, 2, 'layout change refused on the boot disk, both boots');
+      eq((log.match(/HDPart: you booted from/g) || []).length, 2, 'layout change refused on the boot disk, both boots');
       eq((log.match(/^del 10$/gm) || []).length, 2, 'DELETE return code on the boot disk');
       eq((log.match(/^sys 10$/gm) || []).length, 2, 'BACKUP of the SYS: partition refused');
       eq((log.match(/partition you booted from/g) || []).length, 2, 'BACKUP of SYS: says why');
@@ -316,6 +320,19 @@ function backupHeader({ first, count, dosType, env, sum = 0, name = 'X' }) {
 async function backup(key, ks) {
   const s = new CliSuite(key, ks, 'backup');
   const C1 = 'DRIVER=uaehf.device UNIT=2', C2 = 'DRIVER=uaehf.device UNIT=3';
+  // Files for DH0, made before the card: a backup header claiming DH0 itself (a restore
+  // from it must be refused before it reads its data), and a file a refused backup keeps.
+  const pre = `${ROOT}/out/target-cli/${key}/backup-files`;
+  mkdirSync(pre, { recursive: true });
+  makeCard(`${pre}/probe.hdf`, 24 * MiB, [{ dev: 'DH0' }, { dev: 'DH1' }, { dev: 'DH2' }]);
+  {
+    const pr = readRdb(`${pre}/probe.hdf`), d0 = pr.parts[0];
+    const pb0 = readFileSync(`${pre}/probe.hdf`).subarray(d0.block * 512, d0.block * 512 + 512);
+    const env0 = Array.from({ length: 17 }, (_, i) => pb0.readUInt32BE(128 + i * 4));
+    writeFileSync(`${pre}/self.hdpb`, backupHeader({ first: d0.low * pr.cylBlocks, count: (d0.high - d0.low + 1) * pr.cylBlocks, dosType: d0.dosType, env: env0 }));
+    writeFileSync(`${pre}/keep.hdpb`, 'keep me\n');
+    rmSync(`${pre}/probe.hdf`);
+  }
   s.prepare({
     startup: ['FailAt 21\n',
       run('tb', `BACKUP ${C2} TO=LOG:table.hdpb`),
@@ -330,8 +347,9 @@ async function backup(key, ks) {
       run('pb', 'BACKUP DH0 TO=LOG:dh0.hdpb'),
       run('pv', 'VERIFY DH0 FROM=LOG:dh0.hdpb'),
       'CD DH0:\nEcho >>LOG:rc.txt cd0 $RC\nCD LOG:\n',
-      // writes to DH0 (the refused file is created, then deleted), so after VERIFY
-      run('pbself', 'BACKUP DH0 TO=DH0:self.hdpb'),
+      run('pbself', 'BACKUP DH0 TO=DH0:keep.hdpb'),
+      'If EXISTS DH0:keep.hdpb\nEcho >>LOG:rc.txt kept 1\nEndIf\n',
+      run('prself', 'RESTORE DH0 FROM=DH0:self.hdpb FORCE'),
       run('prnf', 'RESTORE DH1 FROM=LOG:dh0.hdpb'),
       // CD only when the restore worked: an unmounted DH1: would wait on a requester
       'HDPart >LOG:pr.txt RESTORE DH1 FROM=LOG:dh0.hdpb FORCE\nSet prc $RC\nEcho >>LOG:rc.txt pr $prc\n',
@@ -343,7 +361,7 @@ async function backup(key, ks) {
       run('ml', `MOUNTLIST ${C1} TO=LOG:MountList`),
       run('ml1', 'MOUNTLIST DH2 TO=LOG:MountList1'),
       'Echo >LOG:done done\n'].join(''),
-    cardParts: () => [{ dev: 'DH0', vol: 'One', files: { HDPart: `${ROOT}/out/HDPart.exe` } }, { dev: 'DH1' }, { dev: 'DH2', vol: 'Two' }],
+    cardParts: () => [{ dev: 'DH0', vol: 'One', files: { HDPart: `${ROOT}/out/HDPart.exe`, 'self.hdpb': `${pre}/self.hdpb`, 'keep.hdpb': `${pre}/keep.hdpb` } }, { dev: 'DH1' }, { dev: 'DH2', vol: 'Two' }],
     card2Parts: () => [{ dev: 'T0' }, { dev: 'T1' }],
   });
   noMount(s.card, [1, 2]); copyFileSync(s.card, `${s.dir}/card-before.hdf`);
@@ -357,12 +375,12 @@ async function backup(key, ks) {
   // a backup cut short: its header promises DH2's size, the data isn't there
   writeFileSync(`${s.dir}/log/short.hdpb`, Buffer.concat([backupHeader({ first: dh2first, count: dh2count, dosType: 0x444F5303, env }), Buffer.alloc(512 * 10)]));
   try {
-    await s.step('Boot and run the script', async () => { await s.e.start(); await s.waitDone(600000); });
+    await s.step('Boot and run the script', async () => { await s.e.start(); await s.waitDone(1200000); });  // 8 MB copies on a 68000
     await sleep(3000);
   } finally { await s.e.stop(); }
   const rc = s.rc();
   await s.step('Return codes', () => {
-    const want = { tb: 0, tset: 5, tv1: 5, trnf: 10, trtest: 5, tr: 5, tv2: 0, trmnt: 10, trkind: 10, pb: 0, cd0: 0, pbself: 10, pv: 0,
+    const want = { tb: 0, tset: 5, tv1: 5, trnf: 10, trtest: 5, tr: 5, tv2: 0, trmnt: 10, trkind: 10, pb: 0, cd0: 0, pbself: 10, kept: 1, prself: 10, pv: 0,
       prnf: 10, pr: 5, cd1: 0, pv1: 0, psmall: 10, psfs: 10, pshort: 10, ml: 0, ml1: 0 };
     for (const [k, v] of Object.entries(want)) eq(rc[k], v, `${k} return code`);
   });
@@ -375,6 +393,7 @@ async function backup(key, ks) {
     has(s.log('trmnt.txt'), 'is mounted as', 'table RESTORE with a mounted partition');
     has(s.log('trkind.txt'), 'table backup', 'table backup onto a partition');
     has(s.log('pbself.txt'), 'on the partition itself', 'backup file on the partition');
+    has(s.log('prself.txt'), 'on the partition itself', 'restore from a file on the partition');
     has(s.log('psmall.txt'), 'needs exactly', 'restore onto a smaller partition');
     has(s.log('psfs.txt'), 'SFS', 'SFS backup elsewhere');
     has(s.log('pshort.txt'), 'shorter than its header', 'truncated backup');
@@ -395,7 +414,7 @@ async function backup(key, ks) {
     ok(file.subarray(512).equals(card.subarray(a1, b1)), 'DH1 holds the backup');
     ok(partInfo(s.card, r, r.parts[1]).hasLabel('One'), 'DH1 label');
     ok(card.subarray(a2, b2).equals(before.subarray(a2, b2)), 'DH2 unchanged by the refused restores');
-    ok(!existsSync(`${s.dir}/log/self.hdpb`), 'no partial file left behind');
+    ok(!readdirSync(`${s.dir}/log`).some((f) => f.endsWith('.tmp')), 'no temporary file left behind');
   });
   await s.step('MountList text', () => {
     const t = s.log('MountList'), t1 = s.log('MountList1');

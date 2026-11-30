@@ -162,6 +162,7 @@ static int copy_out(DeviceHandle *h, uint32_t first, uint32_t count, BPTR fh, Bu
 /* One full read of the file's data: its length and checksum must match the header.
    It reports progress as the first third of a restore (reading is about half the
    time of writing and reading back). */
+static int short_file(void);
 static int file_check(BPTR fh, const BkHeader *hd, Buf *b, const OpsProgress *pr)
 {
     uint32_t done = 0, s = 0;
@@ -169,9 +170,7 @@ static int file_check(BPTR fh, const BkHeader *hd, Buf *b, const OpsProgress *pr
     while (done < hd->count) {
         uint32_t n = hd->count - done;
         if (n > b->chunk / 512u) n = b->chunk / 512u;
-        if (fread_all(fh, b->b, n * 512u))
-            return refused("the backup file is shorter than its header says: it is damaged or\n"
-                           "was cut short. Nothing was written.");
+        if (fread_all(fh, b->b, n * 512u)) return short_file();
         s = bk_sum_add(s, b->b, n * 512u);
         done += n;
         if (stop_asked(pr, done / 2u, hd->count + hd->count / 2u)) return OB_STOPPED;
@@ -203,16 +202,66 @@ static int copy_in(DeviceHandle *h, uint32_t first, uint32_t count, BPTR fh, Buf
             why_clear(); why_s("reading back block "); why_u(first + done); why_s(" failed.");
             return OB_WRITE;
         }
-        for (i = 0; i < n * 512u; i++)
-            if (b->a[i] != b->b[i]) {
-                why_clear(); why_s("block "); why_u(first + done + i / 512u);
-                why_s(" reads back different from what was written.");
-                return OB_VERIFY;
-            }
+        {   /* a long at a time: the buffers are AllocMem'd, so long-aligned */
+            const uint32_t *x = (const uint32_t *)b->a, *y = (const uint32_t *)b->b;
+            for (i = 0; i < n * 128u; i++)
+                if (x[i] != y[i]) {
+                    why_clear(); why_s("block "); why_u(first + done + i / 128u);
+                    why_s(" reads back different from what was written.");
+                    return OB_VERIFY;
+                }
+        }
         done += n;
         if (stop_asked(pr, base_done + done, total)) return OB_STOPPED;
     }
     return OB_OK;
+}
+
+/* A backup is written to "<path>.tmp" and renamed over path only when complete, so
+   a refused or failed backup never touches a file already at path. */
+static char g_tmp[264];
+static BPTR open_new(const char *path)
+{
+    int n = 0, k;
+    while (path[n] && n < (int)sizeof g_tmp - 5) { g_tmp[n] = path[n]; n++; }
+    for (k = 0; k < 4; k++) g_tmp[n + k] = ".tmp"[k];
+    g_tmp[n + 4] = 0;
+    return Open((STRPTR)g_tmp, MODE_NEWFILE);
+}
+/* Close the temp file; on OB_OK put it in place of path, else delete it. */
+static int close_new(BPTR fh, const char *path, int r)
+{
+    Close(fh);
+    if (r != OB_OK) { DeleteFile((STRPTR)g_tmp); return r; }
+    DeleteFile((STRPTR)path);
+    if (!Rename((STRPTR)g_tmp, (STRPTR)path)) {
+        why_clear(); why_s("the backup was written, but couldn't be renamed: it is in "); why_s(g_tmp); why_s(".");
+        return OB_FILE;
+    }
+    return OB_OK;
+}
+
+/* Does the file hold at least the header's blocks? (A quick check, no data read.) */
+static int file_long_enough(BPTR fh, const BkHeader *hd)
+{
+    LONG end;
+    if (Seek(fh, 0, OFFSET_END) < 0) return 0;
+    end = Seek(fh, 0, OFFSET_CURRENT);
+    Seek(fh, 512, OFFSET_BEGINNING);
+    return end >= 0 && (uint32_t)end >= 512u + hd->count * 512u;
+}
+static int short_file(void)
+{
+    return refused("the backup file is shorter than its header says: it is damaged or\n"
+                   "was cut short. Nothing was written.");
+}
+
+/* A copy buffer for the table area, within what every partition's controller settings allow. */
+static int table_buf(Buf *b)
+{
+    uint32_t maxt, mask, mem;
+    bk_strictest(&g_om, &maxt, &mask, &mem);
+    return buf_alloc(b, chunk_blocks(maxt) * 512u, mem, mask);
 }
 
 static DeviceHandle *open_disk(const char *drv, uint32_t unit)
@@ -265,9 +314,9 @@ int ops_backup_table(const char *drv, uint32_t unit, const char *path)
     for (i = 0; i < 39 && di.model[i]; i++) hd.model[i] = di.model[i];
     hd.first_block = 0; hd.count = count;
 
-    if (buf_alloc(&b, chunk_blocks(65536u) * 512u, 0, 0xFFFFFFFFu)) { dev_close(h); return refused("not enough memory."); }
-    fh = Open((STRPTR)path, MODE_NEWFILE);
-    if (!fh) { buf_free(&b); dev_close(h); why_s("couldn't create "); why_s(path); why_s("."); return OB_FILE; }
+    if (table_buf(&b)) { dev_close(h); return refused("not enough memory the controller can reach (BufMemType and Mask)."); }
+    fh = open_new(path);
+    if (!fh) { buf_free(&b); dev_close(h); why_s("couldn't create "); why_s(g_tmp); why_s("."); return OB_FILE; }
     bk_encode(&hd, g_blk);
     r = fwrite_all(fh, g_blk, 512) ? OB_FILE : copy_out(h, 0, count, fh, &b, &sum, 0);
     if (r == OB_OK) {
@@ -276,8 +325,7 @@ int ops_backup_table(const char *drv, uint32_t unit, const char *path)
         if (Seek(fh, 0, OFFSET_BEGINNING) < 0 || fwrite_all(fh, g_blk, 512)) r = OB_FILE;
     }
     if (r == OB_FILE && !g_why[0]) why_s("couldn't write the backup file.");
-    Close(fh);
-    if (r != OB_OK) DeleteFile((STRPTR)path);
+    r = close_new(fh, path, r);
     buf_free(&b); dev_close(h);
     return r;
 }
@@ -350,9 +398,13 @@ int ops_restore_table(const char *drv, uint32_t unit, const char *path, int test
         why_s(", the disk has "); why_mb(di.total_blocks); why_s(".");
         return OB_REFUSED;
     }
-    if (buf_alloc(&b, chunk_blocks(65536u) * 512u, 0, 0xFFFFFFFFu)) { Close(fh); dev_close(h); return refused("not enough memory."); }
+    if (!file_long_enough(fh, &hd)) { Close(fh); dev_close(h); return short_file(); }
+    if (test) { Close(fh); dev_close(h); return OB_OK; }
+    rdb_model_free(&g_om);
+    if (rdb_parse(&g_om, dev_block_io, h) != RDB_OK) { rdb_model_free(&g_om); memset(&g_om, 0, sizeof g_om); }   /* no table: the safest settings */
+    if (table_buf(&b)) { Close(fh); dev_close(h); return refused("not enough memory the controller can reach (BufMemType and Mask)."); }
     r = file_check(fh, &hd, &b, 0);
-    if (r == OB_OK && !test) r = copy_in(h, 0, hd.count, fh, &b, 0, 0, hd.count);
+    if (r == OB_OK) r = copy_in(h, 0, hd.count, fh, &b, 0, 0, hd.count);
     Close(fh); buf_free(&b);
     if (r == OB_OK) {
         dev_inquiry_model(h, di.model);
@@ -446,6 +498,20 @@ static int file_not_on(BPTR fh, const PartInfo *pi)
    locking it is retried for up to about 5 seconds. On failure ops_why() gets the
    DOS error through busy_why(). */
 static LONG g_inhibit_err;
+/* The same check before the file exists: the volume the path names. */
+static int path_not_on(const char *path, const PartInfo *pi)
+{
+    struct DevProc *dp;
+    void *pp;
+    int on = 0;
+    if (!pi->live[0]) return OB_OK;
+    pp = safety_device_port(pi->live);
+    dp = GetDeviceProc((STRPTR)path, 0);
+    if (dp) { on = pp && dp->dvp_Port == (struct MsgPort *)pp; FreeDeviceProc(dp); }
+    if (on) return refused("the backup file would be on the partition itself. Put it on another disk.");
+    return OB_OK;
+}
+
 static int inhibit(const PartInfo *pi, int on)
 {
     int tries;
@@ -485,9 +551,10 @@ int ops_backup_part(const char *drv, uint32_t unit, int index, const char *path,
                   g_om.parts[index].bufmemtype, g_om.parts[index].mask)) {
         dev_close(h); return refused("not enough memory the controller can reach (BufMemType and Mask).");
     }
-    fh = Open((STRPTR)path, MODE_NEWFILE);
-    if (!fh) { buf_free(&b); dev_close(h); why_s("couldn't create "); why_s(path); why_s("."); return OB_FILE; }
-    if ((r = file_not_on(fh, pi)) != OB_OK) { Close(fh); DeleteFile((STRPTR)path); buf_free(&b); dev_close(h); return r; }
+    if ((r = path_not_on(path, pi)) != OB_OK) { buf_free(&b); dev_close(h); return r; }
+    fh = open_new(path);
+    if (!fh) { buf_free(&b); dev_close(h); why_s("couldn't create "); why_s(g_tmp); why_s("."); return OB_FILE; }
+    if ((r = file_not_on(fh, pi)) != OB_OK) { close_new(fh, path, r); buf_free(&b); dev_close(h); return r; }
 
     memset(&hd, 0, sizeof hd);
     memset(&di, 0, sizeof di);
@@ -518,8 +585,7 @@ int ops_backup_part(const char *drv, uint32_t unit, int index, const char *path,
         if (Seek(fh, 0, OFFSET_BEGINNING) < 0 || fwrite_all(fh, g_blk, 512)) r = OB_FILE;
     }
     if (r == OB_FILE && !g_why[0]) why_s("couldn't write the backup file (disk full?).");
-    Close(fh);
-    if (r != OB_OK) DeleteFile((STRPTR)path);
+    r = close_new(fh, path, r);
     buf_free(&b); dev_close(h);
     return r;
 }
@@ -631,12 +697,15 @@ int ops_restore_part(const char *drv, uint32_t unit, int index, const char *path
                                "Restore it when it isn't mounted (after a reboot without it).");
             }
     }
+    if ((r = file_not_on(fh, pi)) != OB_OK) { Close(fh); dev_close(h); return r; }
+    if (!file_long_enough(fh, &hd)) { Close(fh); dev_close(h); return short_file(); }
+    if (test) { Close(fh); dev_close(h); return OB_OK; }
     if (buf_alloc(&b, chunk_blocks(g_om.parts[index].maxtransfer) * 512u,
                   g_om.parts[index].bufmemtype, g_om.parts[index].mask)) {
         Close(fh); dev_close(h); return refused("not enough memory the controller can reach (BufMemType and Mask).");
     }
     r = file_check(fh, &hd, &b, pr);
-    if (r == OB_OK && !test) {
+    if (r == OB_OK) {
         if (g_om.parts[index].dos_type != dt) {
             RdbPartPatch pp; int changed = 0;
             memset(&pp, 0, sizeof pp);
