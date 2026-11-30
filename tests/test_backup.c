@@ -200,8 +200,24 @@ static void test_block_name(void)
     memcpy(b, "BADB", 4); bk_block_name(b, out); CHECK(strcmp(out, "BADB") == 0);
 }
 
+static void test_mask_ok(void)
+{
+    /* the usual Mask: word-aligned, below 2 GB */
+    CHECK(bk_mask_ok(0x00200000u, 131072u, 0x7FFFFFFEu));
+    CHECK(!bk_mask_ok(0x00200001u, 131072u, 0x7FFFFFFEu));     /* odd start */
+    CHECK(!bk_mask_ok(0x80000000u, 512u, 0x7FFFFFFEu));        /* above the range */
+    /* Zorro II DMA: the whole buffer within 24 bits */
+    CHECK(bk_mask_ok(0x00F00000u, 65536u, 0x00FFFFFEu));
+    CHECK(!bk_mask_ok(0x00FF8000u, 65536u, 0x00FFFFFEu));      /* runs past 16 MB */
+    CHECK(!bk_mask_ok(0x07000000u, 512u, 0x00FFFFFEu));
+    /* long-aligned */
+    CHECK(bk_mask_ok(0x00200004u, 1024u, 0xFFFFFFFCu));
+    CHECK(!bk_mask_ok(0x00200002u, 1024u, 0xFFFFFFFCu));
+}
+
 int main(void)
 {
+    test_mask_ok();
     test_header_roundtrip();
     test_header_corrupt();
     test_sum();

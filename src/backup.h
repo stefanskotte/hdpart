@@ -48,6 +48,10 @@ int bk_part_fits(const BkHeader *h, uint32_t tgt_first_block, uint32_t tgt_block
 /* A partition span HDPart can copy to a file: BK_OK, BK_NO_4G or BK_NO_2G. */
 int bk_part_limits(uint32_t first_block, uint32_t blocks);
 
+/* Can a controller with this Mask transfer to [addr, addr+bytes)? The start must
+   be aligned as the Mask's low bits say, and the whole buffer below its top. */
+int bk_mask_ok(uint32_t addr, uint32_t bytes, uint32_t mask);
+
 /* Name a table block for a verify report: "RDSK", "PART DH0", "FSHD", "LSEG", "BADB" or "other". */
 void bk_block_name(const uint8_t blk[512], char out[40]);
 

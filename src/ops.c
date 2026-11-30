@@ -106,12 +106,6 @@ int ops_peek_kind(const char *path, BkHeader *h)
    partition's controller can reach (BufMemType, Mask). */
 typedef struct { uint8_t *a, *b; uint32_t size, chunk; } Buf;
 
-static int mask_ok(const void *p, uint32_t n, uint32_t mask)
-{
-    uint32_t lo = (uint32_t)p, hi = lo + n - 1u;
-    return (lo & ~mask) == 0 && (hi & ~mask) == 0;
-}
-
 static int buf_alloc(Buf *b, uint32_t chunk, uint32_t memtype, uint32_t mask)
 {
     static const ULONG tries[3] = { 0, MEMF_24BITDMA, MEMF_CHIP };
@@ -121,7 +115,7 @@ static int buf_alloc(Buf *b, uint32_t chunk, uint32_t memtype, uint32_t mask)
         ULONG t = (i == 0 ? (ULONG)memtype : tries[i]) | MEMF_PUBLIC;
         uint8_t *p = (uint8_t *)AllocMem(b->size, t);
         if (!p) continue;
-        if (mask_ok(p, b->size, mask)) { b->a = p; b->b = p + chunk; return 0; }
+        if (bk_mask_ok((uint32_t)p, b->size, mask)) { b->a = p; b->b = p + chunk; return 0; }
         FreeMem(p, b->size);
     }
     return -1;
@@ -448,10 +442,28 @@ static int file_not_on(BPTR fh, const PartInfo *pi)
     return OB_OK;
 }
 
+/* A volume just uninhibited may still be busy (revalidating, writing out), so
+   locking it is retried for up to about 5 seconds. On failure ops_why() gets the
+   DOS error through busy_why(). */
+static LONG g_inhibit_err;
 static int inhibit(const PartInfo *pi, int on)
 {
+    int tries;
     if (!pi->live[0]) return 1;
-    return Inhibit((STRPTR)pi->colon, on ? DOSTRUE : DOSFALSE) ? 1 : 0;
+    if (!on) return Inhibit((STRPTR)pi->colon, DOSFALSE) ? 1 : 0;
+    for (tries = 0; tries < 10; tries++) {
+        if (Inhibit((STRPTR)pi->colon, DOSTRUE)) return 1;
+        g_inhibit_err = IoErr();
+        Delay(25);
+    }
+    return 0;
+}
+static int busy_why(const char *doing)
+{
+    why_clear(); why_s("the partition couldn't be locked for the "); why_s(doing);
+    why_s(" (DOS error "); why_u((uint32_t)g_inhibit_err);
+    why_s("). Close any files or windows on it and try again.");
+    return OB_REFUSED;
 }
 
 int ops_backup_part(const char *drv, uint32_t unit, int index, const char *path, const OpsProgress *pr)
@@ -493,7 +505,7 @@ int ops_backup_part(const char *drv, uint32_t unit, int index, const char *path,
     bk_encode(&hd, g_blk);
     if (fwrite_all(fh, g_blk, 512)) r = OB_FILE;
     else {
-        if (!inhibit(pi, 1)) r = refused("the partition couldn't be locked for the copy (is it busy?).");
+        if (!inhibit(pi, 1)) r = busy_why("copy");
         else {
             inh = 1;
             r = copy_out(h, pi->first, pi->count, fh, &b, &sum, pr);
@@ -535,7 +547,7 @@ int ops_verify_part(const char *drv, uint32_t unit, int index, const char *path,
                   g_om.parts[index].bufmemtype, g_om.parts[index].mask)) {
         Close(fh); dev_close(h); return refused("not enough memory the controller can reach (BufMemType and Mask).");
     }
-    if (!inhibit(pi, 1)) r = refused("the partition couldn't be locked for the compare (is it busy?).");
+    if (!inhibit(pi, 1)) r = busy_why("compare");
     else {
         inh = 1;
         while (done < hd.count && r == OB_OK) {
@@ -634,7 +646,7 @@ int ops_restore_part(const char *drv, uint32_t unit, int index, const char *path
             } else g_om.parts[index].dos_type = dt;
         }
         if (r == OB_OK) {
-            if (!inhibit(pi, 1)) r = refused("the partition couldn't be locked for the restore (is it busy?).");
+            if (!inhibit(pi, 1)) r = busy_why("restore");
             else {
                 inh = 1;
                 r = copy_in(h, pi->first, hd.count, fh, &b, pr, hd.count / 2u, hd.count + hd.count / 2u);

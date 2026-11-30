@@ -225,3 +225,14 @@ void bk_block_name(const uint8_t blk[512], char out[40])
     while (s[i]) { out[i] = s[i]; i++; }
     out[i] = 0;
 }
+
+int bk_mask_ok(uint32_t addr, uint32_t bytes, uint32_t mask)
+{
+    uint32_t align, top, last;
+    if (bytes == 0 || mask == 0) return 0;
+    align = (mask & (0u - mask)) - 1u;      /* the bits below the Mask's lowest set bit */
+    top = mask | align;
+    last = addr + bytes - 1u;
+    if (last < addr) return 0;              /* wraps */
+    return (addr & align) == 0 && (addr & ~top) == 0 && (last & ~top) == 0;
+}

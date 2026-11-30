@@ -90,6 +90,11 @@ HDPart FILESYSTEM LIST|ADD|COPY|REMOVE DRIVER=<device> UNIT=<n> [FILE=] [DOSTYPE
                   [FROMDRIVER=] [FROMUNIT=]
 HDPart LOADDRIVER <file>
 HDPart QUICKSETUP [WORK] [GAMES] [DEMOS]
+
+HDPart BACKUP    [<partition>] [DRIVER=<device> UNIT=<n>] TO=<file>
+HDPart VERIFY    [<partition>] [DRIVER=<device> UNIT=<n>] FROM=<file>
+HDPart RESTORE   [<partition>] [DRIVER=<device> UNIT=<n>] FROM=<file> [FORCE] [TEST]
+HDPart MOUNTLIST [<partition>] [DRIVER=<device> UNIT=<n>] TO=<file>
 ```
 
 - **A partition** is named as you know it, `DH0` or `DH0:`. HDPart first looks for a
@@ -130,6 +135,8 @@ HDPart QUICKSETUP [WORK] [GAMES] [DEMOS]
   A1200 or A4000 with one card on the internal IDE port. It makes System plus what
   you name, and formats them. If the card's old volumes were in use, it writes the
   table, and the same command after a restart finishes the card.
+- `BACKUP`, `VERIFY`, `RESTORE` and `MOUNTLIST` work on one partition when you name
+  it, else on the disk's partition table. See [Backups](#backups).
 - `TEST` says what would happen and writes nothing. `QUIET` (on `SET` and `BOOTPRI`)
   prints only errors. `REBOOT` reboots after 5 seconds, and only when something was
   written.
@@ -182,6 +189,51 @@ HDPart SPLIT DRIVER=scsi.device UNIT=1 COUNT=2 FORCE
 HDPart FORMAT DH0 NAME=Work FORCE
 HDPart FORMAT DH1 NAME=Games FORCE
 ```
+
+## Backups
+
+HDPart can save a disk's **partition table**, or one **partition**, to a file, check a
+disk against it, and put it back. In the window: *Disk > Back up table...*, *Restore
+table...*, *Verify backup...*, and *Partition > Back up...*, *Restore...*. From the
+Shell: `BACKUP`, `VERIFY` and `RESTORE` (above).
+
+- **A table backup** holds the whole partition table area, filesystem drivers
+  included, byte for byte. It restores onto a disk with the same sector size that is
+  big enough for its partitions, so a replacement card of the same size works. HDPart
+  notes when the card's model differs. Restoring changes the partitions, so reboot
+  afterwards.
+- **A partition backup** holds every block of the partition. A mounted partition is
+  locked while it is copied, so the copy is consistent. Where it can go back:
+
+  | Filesystem | The partition it restores onto |
+  |---|---|
+  | FFS, OFS (`DOS\x`) | Exactly the same size, anywhere |
+  | PFS3 | The same size or larger (the rest stays unused) |
+  | SFS | The one it was made from: same start, same size |
+  | Others | Exactly the same size |
+
+  Restoring sets the partition's filesystem type to the backup's. A partition that
+  wasn't mounted is mounted afterwards.
+- **`VERIFY`** returns 0 when the disk matches the backup and 5 when it differs, and
+  names what differs.
+- **Refused:**
+  - backing up or verifying the partition you booted from;
+  - restoring anything onto the disk you booted from (boot from the HDPart floppy);
+  - a backup file on the partition being backed up;
+  - a filesystem the disk has no driver for;
+  - a partition mounted as another filesystem;
+  - from the command line, a table restore while one of the disk's partitions is
+    mounted.
+- **Limits:** HDPart reaches the first 4 GB of a disk, and a backup file stops at
+  2 GB, because AmigaOS 2.x and 3.x files do. A partition beyond either is refused
+  before anything is read.
+- A restore that is stopped or fails leaves that partition damaged. Restore it again.
+
+**MountList:** *Disk > Export MountList...* or `HDPart MOUNTLIST` writes a classic
+`DEVS:MountList` entry for every partition, or the one named, with all its settings.
+FFS partitions get `FileSystem = L:FastFileSystem`. For PFS3 and SFS the driver is in
+the partition table, so the entry has a commented-out `FileSystem` line to point at
+the handler on the machine that mounts it.
 
 ## Credits & attribution
 

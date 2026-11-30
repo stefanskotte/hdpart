@@ -79,6 +79,9 @@ block fields fails.
 | `reboot` | Boots from the card's DH0, whose startup-sequence runs `BOOTPRI DH0=2 DH1=0 REBOOT` on the disk it booted from. It must reboot exactly once, then find nothing to change. `DELETE` on that disk is refused on both boots |
 | `layout` | A blank card: `INIT`, `SPLIT`, `DELETE`, `RESIZE`, `ADD`, `FILESYSTEM ADD`/`LIST`/`REMOVE`, `SET FS=PFS3`, `FORMAT` (fresh FFS and fresh PFS3, then a file written to the new volume), and the refusals once partitions are mounted. The table, the embedded handler (byte-exact) and the volume labels are checked on the host. Its FFS volume is called Sys, which once fooled the boot-disk check |
 | `quick` | `QUICKSETUP` on a 256 MB card on emulated IDE: `TEST`, without `FORCE`, and a real run, then the three volumes are checked. On KS 2.04 (an A500+, no IDE port) it must refuse and leave the card untouched |
+| `backup` | Two cards. On the second (nothing mounted): `BACKUP` the table, `SET`, `VERIFY` (5), `RESTORE` without `FORCE`, with `TEST`, then for real, and `VERIFY` (0); the table is compared byte for byte on the host. On the first: `BACKUP DH0` (mounted, locked for the copy), `RESTORE` it onto `DH1` (unmounted, then mounted and entered with `CD`), `VERIFY`, and the refusals: a mounted disk, the wrong kind of file, the file on the partition itself, a smaller partition, an SFS backup from elsewhere and a truncated file. `MOUNTLIST` text is checked on the host |
+
+`reboot` also checks that `BACKUP` refuses the partition it booted from (SYS:).
 
 `CLI_ONLY=layout,quick` runs only some scenarios.
 
